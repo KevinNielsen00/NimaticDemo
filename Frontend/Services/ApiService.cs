@@ -129,4 +129,19 @@ public class ApiService
             throw new HttpRequestException($"POST {url} failed: {(int)resp.StatusCode} {resp.ReasonPhrase}: {content}");
         return await resp.Content.ReadFromJsonAsync<UnitDto>();
     }
+
+    public async Task<List<UnitDto>> GetUnitsForAccountAsync(Guid accountId)
+    {
+        return await _httpClient.GetFromJsonAsync<List<UnitDto>>(
+            $"{BackendBase}api/admin/accounts/{accountId}/units")
+            ?? new List<UnitDto>();
+    }
+
+    public async Task RemoveUnitFromAccountAsync(Guid accountId, Guid unitId)
+    {
+        var response = await _httpClient.DeleteAsync(
+            $"{BackendBase}api/admin/accounts/{accountId}/units/{unitId}");
+
+        response.EnsureSuccessStatusCode();
+    }
 }

@@ -146,6 +146,75 @@ else
                 </div>
             </div>
         </div>
+        <div class="col-12">
+            <div class="card">
+                <div class="card-header">
+                    Remove Unit from Dealer or Customer
+                </div>
+
+                <div class="card-body">
+                    <div class="row g-2 align-items-end">
+                        <div class="col-md-3">
+                            <label class="form-label">Account type</label>
+                            <select class="form-select" @bind="removeAccountFilter">
+                                <option value="Dealers">Dealers</option>
+                                <option value="Customers">Customers</option>
+                            </select>
+                        </div>
+
+                        <div class="col-md-5">
+                            <label class="form-label">Account</label>
+                            <select class="form-select"
+                                    @bind="removeAccountId"
+                                    @bind:after="LoadUnitsForRemoval">
+                                <option value="">-- choose account --</option>
+
+                                @foreach (var account in AccountsForRemoval)
+                                {
+                                    <option value="@account.Id">
+                                        @account.Email (@account.Name)
+                                    </option>
+                                }
+                            </select>
+                        </div>
+
+                        <div class="col-md-4">
+                            <label class="form-label">Unit MAC address</label>
+                            <select class="form-select" @bind="removeUnitId">
+                                <option value="">-- choose unit --</option>
+
+                                @foreach (var unit in unitsForRemoval)
+                                {
+                                    <option value="@unit.Id">
+                                        @unit.MacAddress
+                                        @(!string.IsNullOrWhiteSpace(unit.UnitName)
+                                            ? $" - {unit.UnitName}"
+                                            : "")
+                                    </option>
+                                }
+                            </select>
+                        </div>
+                    </div>
+
+                    <div class="mt-3">
+                        <button class="btn btn-danger"
+                                @onclick="RemoveUnit"
+                                disabled="@(isProcessingRemove ||
+                                           removeAccountId is null ||
+                                           removeUnitId is null)">
+                            @(isProcessingRemove ? "Removing..." : "Remove Unit")
+                        </button>
+                    </div>
+
+                    @if (!string.IsNullOrWhiteSpace(removeMsg))
+                    {
+                        <div class="alert alert-info mt-3">
+                            @removeMsg
+                        </div>
+                    }
+                </div>
+            </div>
+        </div>
     </div>
 }
 
@@ -360,6 +429,85 @@ else
         finally
         {
             isProcessingAssign = false;
+            StateHasChanged();
+        }
+    }
+
+    List<UnitDto> unitsForRemoval = new();
+
+    Guid? removeAccountId;
+    Guid? removeUnitId;
+
+    string removeAccountFilter = "Dealers";
+    string removeMsg = "";
+    bool isProcessingRemove;
+
+    IEnumerable<AccountDto> AccountsForRemoval =>
+        accounts.Where(a =>
+            removeAccountFilter == "Dealers"
+                ? a.Role == AccountRole.Dealer
+                : a.Role == AccountRole.Customer);
+
+    async Task LoadUnitsForRemoval()
+    {
+        removeUnitId = null;
+        unitsForRemoval = new();
+
+        if (!removeAccountId.HasValue)
+            return;
+
+        try
+        {
+            unitsForRemoval =
+                await Api.GetUnitsForAccountAsync(removeAccountId.Value);
+
+            removeMsg = unitsForRemoval.Count == 0
+                ? "Denne account har ingen units."
+                : "";
+        }
+        catch (Exception ex)
+        {
+            removeMsg = ex.Message;
+        }
+
+        await InvokeAsync(StateHasChanged);
+    }
+
+    async Task RemoveUnit()
+    {
+        if (!removeAccountId.HasValue || !removeUnitId.HasValue)
+            return;
+
+        isProcessingRemove = true;
+        removeMsg = "";
+
+        try
+        {
+            var removedUnit = unitsForRemoval
+                .FirstOrDefault(u => u.Id == removeUnitId.Value);
+
+            await Api.RemoveUnitFromAccountAsync(
+                removeAccountId.Value,
+                removeUnitId.Value);
+
+            unitsForRemoval.RemoveAll(u => u.Id == removeUnitId.Value);
+            removeUnitId = null;
+
+            removeMsg = removedUnit is null
+                ? "Unit removed."
+                : $"Unit {removedUnit.MacAddress} was removed from the account.";
+        }
+        catch (HttpRequestException ex)
+        {
+            removeMsg = ex.Message;
+        }
+        catch (Exception ex)
+        {
+            removeMsg = ex.Message;
+        }
+        finally
+        {
+            isProcessingRemove = false;
             StateHasChanged();
         }
     }

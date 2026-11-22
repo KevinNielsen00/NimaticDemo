@@ -173,4 +173,51 @@ public class AdminController : ControllerBase
 
         return Ok(result);
     }
+
+    [HttpGet("accounts/{accountId:guid}/units")]
+    public async Task<IActionResult> GetAccountUnits(Guid accountId)
+    {
+        var accountExists = await _db.Accounts
+            .AnyAsync(a => a.Id == accountId);
+
+        if (!accountExists)
+            return NotFound("Account not found.");
+
+        var units = await _db.Units
+            .Where(u => u.AccountId == accountId)
+            .Select(u => new Backend.DTOs.Units.UnitDto
+            {
+                Id = u.Id,
+                MacAddress = u.MacAddress,
+                UnitName = u.UnitName,
+                Location = u.Location,
+                AccountId = u.AccountId,
+                CustomerId = u.CustomerId,
+                CreatedAt = u.CreatedAt
+            })
+            .ToListAsync();
+
+        return Ok(units);
+    }
+
+    [HttpDelete("accounts/{accountId:guid}/units/{unitId:guid}")]
+    public async Task<IActionResult> RemoveUnitFromAccount(
+        Guid accountId,
+        Guid unitId)
+    {
+        var unit = await _db.Units
+            .FirstOrDefaultAsync(u =>
+                u.Id == unitId &&
+                u.AccountId == accountId);
+
+        if (unit == null)
+            return NotFound("Unit is not assigned to this account.");
+
+        unit.AccountId = null;
+        unit.CustomerId = null;
+
+        await _db.SaveChangesAsync();
+
+        return NoContent();
+    }
 }

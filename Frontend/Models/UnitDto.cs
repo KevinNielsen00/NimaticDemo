@@ -7,5 +7,7 @@
         public string UnitName { get; set; } = "";
         public string Location { get; set; } = "";
         public Guid? AccountId { get; set; }
+        public Guid? CustomerId { get; set; }
+        public DateTime CreatedAt { get; set; }
     }
 }
