@@ -56,3 +56,24 @@ window.timeZoneManager = {
         });
     }
 };
+
+window.fileDownload = {
+    downloadTextFile: function (fileName, content, contentType) {
+        const blob = new Blob(["\uFEFF", content], {
+            type: contentType
+        });
+
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+
+        link.href = url;
+        link.download = fileName;
+        link.style.display = "none";
+
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+
+        URL.revokeObjectURL(url);
+    }
+};

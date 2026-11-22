@@ -59,6 +59,12 @@ else
 
     <h5>Measurement History</h5>
 
+    <button class="btn btn-success mb-3"
+            @onclick="ExportMeasurementsAsync"
+            disabled="@isExporting">
+        @(isExporting ? "Exporter..." : "Exportér til Excel")
+    </button>
+
     <table class="table table-striped">
         <thead>
             <tr>
@@ -254,5 +260,59 @@ else
         return await JS.InvokeAsync<string>(
             "timeZoneManager.formatDateTime",
             utcTime.ToString("O"));
+    }
+
+    private bool isExporting;
+
+    private async Task ExportMeasurementsAsync()
+    {
+        if (measurements.Count == 0)
+        {
+            errorMessage = "Der er ingen measurements at eksportere.";
+            return;
+        }
+
+        isExporting = true;
+        errorMessage = null;
+
+        try
+        {
+            var culture = System.Globalization.CultureInfo.GetCultureInfo("da-DK");
+            var csv = new System.Text.StringBuilder();
+
+            // Semikolon fungerer bedst med dansk Excel
+            csv.AppendLine(
+                "Level;Depth (cm);Restarts;Battery;Temperature (°C);Measured At");
+
+            foreach (var measurement in measurements)
+            {
+                csv.AppendLine(string.Join(";",
+                    measurement.FillPercentage.ToString("0.0", culture),
+                    measurement.Depth.ToString(culture),
+                    measurement.Restarts.ToString(culture),
+                    measurement.Battery.ToString("0.00", culture),
+                    measurement.Temperature.ToString("0.0", culture),
+                    measurement.MeasuredAt
+                        .ToLocalTime()
+                        .ToString("dd-MM-yyyy HH:mm:ss", culture)));
+            }
+
+            var fileName =
+                $"measurement-history-{Id:N}-{DateTime.Now:yyyyMMdd-HHmmss}.csv";
+
+            await JS.InvokeVoidAsync(
+                "fileDownload.downloadTextFile",
+                fileName,
+                csv.ToString(),
+                "text/csv;charset=utf-8");
+        }
+        catch (Exception ex)
+        {
+            errorMessage = $"Export fejlede: {ex.Message}";
+        }
+        finally
+        {
+            isExporting = false;
+        }
     }
 }
