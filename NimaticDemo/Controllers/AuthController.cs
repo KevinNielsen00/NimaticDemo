@@ -92,6 +92,12 @@ public class AuthController : ControllerBase
     [HttpPut("change-password")]
     public async Task<IActionResult> ChangePassword([FromBody] ChangePasswordDto dto)
     {
+        if (string.IsNullOrWhiteSpace(dto.NewPassword))
+            return BadRequest("New password is required.");
+
+        if (dto.NewPassword.Length < 8)
+            return BadRequest("New password must be at least 8 characters.");
+
         var sub = User.FindFirstValue(ClaimTypes.NameIdentifier)
                   ?? User.FindFirstValue(System.IdentityModel.Tokens.Jwt.JwtRegisteredClaimNames.Sub);
 
@@ -99,6 +105,7 @@ public class AuthController : ControllerBase
             return Unauthorized();
 
         var account = await _db.Accounts.FindAsync(userId);
+
         if (account == null)
             return Unauthorized();
 
@@ -115,6 +122,7 @@ public class AuthController : ControllerBase
         account.PasswordResetRequired = false;
 
         await _db.SaveChangesAsync();
+
         return NoContent();
     }
 }

@@ -6,8 +6,6 @@
 @inject Frontend.Services.ApiService ApiService
 @inject NavigationManager Navigation
 
-
-
 <h3>Login</h3>
 
 <div class="mb-3">
@@ -68,7 +66,11 @@
                 return;
             }
 
-            Navigation.NavigateTo("/dashboard", forceLoad: true);
+            var targetPage = result.MustChangePassword
+                ? "/change-password"
+                : "/dashboard";
+
+            Navigation.NavigateTo(targetPage, forceLoad: true);
         }
         catch (Exception ex)
         {
