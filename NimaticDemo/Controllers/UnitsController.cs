@@ -138,6 +138,29 @@ public class UnitsController : ControllerBase
         return Ok(measurements);
     }
 
+    [HttpDelete("{unitId:guid}/measurements")]
+    public async Task<IActionResult> DeleteMeasurements(Guid unitId)
+    {
+        var query = GetAccessibleUnitsQuery();
+
+        if (query == null)
+            return Unauthorized();
+
+        var unitExists = await query.AnyAsync(u => u.Id == unitId);
+
+        if (!unitExists)
+            return NotFound("Unit not found.");
+
+        var deletedCount = await _db.Measurements
+            .Where(m => m.UnitId == unitId)
+            .ExecuteDeleteAsync();
+
+        return Ok(new
+        {
+            DeletedCount = deletedCount
+        });
+    }
+
     [HttpPost]
     public async Task<IActionResult> CreateUnit([FromBody] CreateUnitDto dto)
     {

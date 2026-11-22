@@ -59,11 +59,19 @@ else
 
     <h5>Measurement History</h5>
 
-    <button class="btn btn-success mb-3"
-            @onclick="ExportMeasurementsAsync"
-            disabled="@isExporting">
-        @(isExporting ? "Exporter..." : "Exportér til Excel")
-    </button>
+    <div class="mb-3 d-flex gap-2">
+        <button class="btn btn-success"
+                @onclick="ExportMeasurementsAsync"
+                disabled="@isExporting">
+            @(isExporting ? "Exporting..." : "Export to Excel")
+        </button>
+
+        <button class="btn btn-danger"
+                @onclick="DeleteMeasurementsAsync"
+                disabled="@isDeleting">
+            @(isDeleting ? "Deleting..." : "Delete Measurement Data")
+        </button>
+    </div>
 
     <table class="table table-striped">
         <thead>
@@ -313,6 +321,55 @@ else
         finally
         {
             isExporting = false;
+        }
+    }
+
+    private bool isDeleting;
+
+    private async Task DeleteMeasurementsAsync()
+    {
+        if (measurements.Count == 0)
+        {
+            errorMessage = "There is no measurement data to delete.";
+            return;
+        }
+
+        var exportFirst = await JS.InvokeAsync<bool>(
+            "confirm",
+            "Would you like to export the measurement data before deleting it?");
+
+        if (exportFirst)
+        {
+            await ExportMeasurementsAsync();
+        }
+
+        var confirmDelete = await JS.InvokeAsync<bool>(
+            "confirm",
+            "Are you sure you want to delete all measurement data from this unit?");
+
+        if (!confirmDelete)
+            return;
+
+        isDeleting = true;
+        errorMessage = null;
+
+        try
+        {
+            await ApiService.DeleteMeasurementsAsync(Id);
+
+            measurements.Clear();
+            latestMeasurement = null;
+            latestMeasurementTime = "";
+            measurementTimes.Clear();
+        }
+        catch (Exception ex)
+        {
+            errorMessage = $"Could not delete measurement data: {ex.Message}";
+        }
+        finally
+        {
+            isDeleting = false;
+            StateHasChanged();
         }
     }
 }
