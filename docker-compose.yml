@@ -19,6 +19,8 @@ services:
       PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD}
     ports:
       - "127.0.0.1:8080:80"
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
     depends_on:
       - postgres
 
@@ -66,3 +68,5 @@ services:
 volumes:
   postgres_data:
     name: nimaticdemo_postgres_data
+  pgadmin_data:
+    name: nimaticdemo_pgadmin_data
