@@ -214,77 +214,77 @@ else
                         </div>
                     }
                 </div>
-                <div class="col-12">
-                    <div class="card">
-                        <div class="card-header">
-                            Delete Unit
+            </div>
+        </div>
+        <div class="col-12">
+            <div class="card">
+                <div class="card-header">
+                    Delete Unit
+                </div>
+
+                <div class="card-body">
+                    <label class="form-label">Unit</label>
+
+                    <select class="form-select"
+                            @bind="selectedDeleteUnitId">
+                        <option value="">-- choose unit --</option>
+
+                        @foreach (var unit in unitsForDeletion)
+                        {
+                            <option value="@unit.Id">
+                                @unit.MacAddress
+                                @(!string.IsNullOrWhiteSpace(unit.UnitName)
+                                    ? $" - {unit.UnitName}"
+                                    : "")
+                            </option>
+                        }
+                    </select>
+
+                    @if (selectedDeleteUnit is not null)
+                    {
+                        <div class="card mt-3">
+                            <div class="card-body">
+                                <h5>Unit data</h5>
+
+                                <p class="mb-1">
+                                    <strong>MAC address:</strong>
+                                    @selectedDeleteUnit.MacAddress
+                                </p>
+
+                                <p class="mb-1">
+                                    <strong>Name:</strong>
+                                    @(string.IsNullOrWhiteSpace(selectedDeleteUnit.UnitName)
+                                        ? "Not specified"
+                                        : selectedDeleteUnit.UnitName)
+                                </p>
+
+                                <p class="mb-1">
+                                    <strong>Location:</strong>
+                                    @(string.IsNullOrWhiteSpace(selectedDeleteUnit.Location)
+                                        ? "Not specified"
+                                        : selectedDeleteUnit.Location)
+                                </p>
+
+                                <p class="mb-0">
+                                    <strong>Created:</strong>
+                                    @selectedDeleteUnit.CreatedAt.ToLocalTime()
+                                </p>
+                            </div>
                         </div>
 
-                        <div class="card-body">
-                            <label class="form-label">Unit</label>
+                        <button class="btn btn-danger mt-3"
+                                @onclick="DeleteSelectedUnitAsync"
+                                disabled="@isDeletingUnit">
+                            @(isDeletingUnit ? "Deleting..." : "Delete Unit")
+                        </button>
+                    }
 
-                            <select class="form-select"
-                                    @bind="selectedDeleteUnitId">
-                                <option value="">-- choose unit --</option>
-
-                                @foreach (var unit in unitsForDeletion)
-                                {
-                                    <option value="@unit.Id">
-                                        @unit.MacAddress
-                                        @(!string.IsNullOrWhiteSpace(unit.UnitName)
-                                            ? $" - {unit.UnitName}"
-                                            : "")
-                                    </option>
-                                }
-                            </select>
-
-                            @if (selectedDeleteUnit is not null)
-                            {
-                                <div class="card mt-3">
-                                    <div class="card-body">
-                                        <h5>Unit data</h5>
-
-                                        <p class="mb-1">
-                                            <strong>MAC address:</strong>
-                                            @selectedDeleteUnit.MacAddress
-                                        </p>
-
-                                        <p class="mb-1">
-                                            <strong>Name:</strong>
-                                            @(string.IsNullOrWhiteSpace(selectedDeleteUnit.UnitName)
-                                                ? "Not specified"
-                                                : selectedDeleteUnit.UnitName)
-                                        </p>
-
-                                        <p class="mb-1">
-                                            <strong>Location:</strong>
-                                            @(string.IsNullOrWhiteSpace(selectedDeleteUnit.Location)
-                                                ? "Not specified"
-                                                : selectedDeleteUnit.Location)
-                                        </p>
-
-                                        <p class="mb-0">
-                                            <strong>Created:</strong>
-                                            @selectedDeleteUnit.CreatedAt.ToLocalTime()
-                                        </p>
-                                    </div>
-                                </div>
-
-                                <button class="btn btn-danger mt-3"
-                                        @onclick="DeleteSelectedUnitAsync"
-                                        disabled="@isDeletingUnit">
-                                    @(isDeletingUnit ? "Deleting..." : "Delete Unit")
-                                </button>
-                            }
-
-                            @if (!string.IsNullOrWhiteSpace(deleteUnitMessage))
-                            {
-                                <div class="alert alert-info mt-3">
-                                    @deleteUnitMessage
-                                </div>
-                            }
+                    @if (!string.IsNullOrWhiteSpace(deleteUnitMessage))
+                    {
+                        <div class="alert alert-info mt-3">
+                            @deleteUnitMessage
                         </div>
-                    </div>
+                    }
                 </div>
             </div>
         </div>
