@@ -232,11 +232,9 @@ else
                         @foreach (var unit in unitsForDeletion)
                         {
                             <option value="@unit.Id">
-                                @unit.MacAddress
-                                @(!string.IsNullOrWhiteSpace(unit.UnitName)
-                                    ? $" - {unit.UnitName}"
-                                    : "")
+                                @GetUnitDisplayName(unit)
                             </option>
+                        }
                         }
                     </select>
 
@@ -248,7 +246,9 @@ else
 
                                 <p class="mb-1">
                                     <strong>MAC address:</strong>
-                                    @selectedDeleteUnit.MacAddress
+                                    @(string.IsNullOrWhiteSpace(selectedDeleteUnit.MacAddress)
+                                        ? "Not specified"
+                                        : selectedDeleteUnit.MacAddress)
                                 </p>
 
                                 <p class="mb-1">
@@ -360,6 +360,22 @@ else
                 }
             }
         }
+    }
+
+    private static string GetUnitDisplayName(UnitDto unit)
+    {
+        var nameParts = new List<string>();
+
+        if (!string.IsNullOrWhiteSpace(unit.MacAddress))
+            nameParts.Add(unit.MacAddress);
+
+        if (!string.IsNullOrWhiteSpace(unit.UnitName))
+            nameParts.Add(unit.UnitName);
+
+        if (nameParts.Count == 0)
+            return $"Unit without MAC address ({unit.Id})";
+
+        return string.Join(" - ", nameParts);
     }
 
     protected override void OnInitialized()
@@ -607,7 +623,8 @@ else
 
         var confirmed = await JS.InvokeAsync<bool>(
             "confirm",
-            $"Are you sure you want to permanently delete unit {unit?.MacAddress}? " +
+            $"Are you sure you want to permanently delete " +
+            $"{GetUnitDisplayName(unit)}? " +
             "All measurement data for this unit will also be deleted.");
 
         if (!confirmed)
