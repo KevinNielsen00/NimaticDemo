@@ -5,6 +5,7 @@
 @inject Frontend.Services.AuthService AuthService
 @inject NavigationManager Nav
 @inject AuthenticationStateProvider AuthStateProvider
+@inject IJSRuntime JS
 
 <h3>Admin panel</h3>
 
@@ -213,6 +214,78 @@ else
                         </div>
                     }
                 </div>
+                <div class="col-12">
+                    <div class="card">
+                        <div class="card-header">
+                            Delete Unit
+                        </div>
+
+                        <div class="card-body">
+                            <label class="form-label">Unit</label>
+
+                            <select class="form-select"
+                                    @bind="selectedDeleteUnitId">
+                                <option value="">-- choose unit --</option>
+
+                                @foreach (var unit in unitsForDeletion)
+                                {
+                                    <option value="@unit.Id">
+                                        @unit.MacAddress
+                                        @(!string.IsNullOrWhiteSpace(unit.UnitName)
+                                            ? $" - {unit.UnitName}"
+                                            : "")
+                                    </option>
+                                }
+                            </select>
+
+                            @if (selectedDeleteUnit is not null)
+                            {
+                                <div class="card mt-3">
+                                    <div class="card-body">
+                                        <h5>Unit data</h5>
+
+                                        <p class="mb-1">
+                                            <strong>MAC address:</strong>
+                                            @selectedDeleteUnit.MacAddress
+                                        </p>
+
+                                        <p class="mb-1">
+                                            <strong>Name:</strong>
+                                            @(string.IsNullOrWhiteSpace(selectedDeleteUnit.UnitName)
+                                                ? "Not specified"
+                                                : selectedDeleteUnit.UnitName)
+                                        </p>
+
+                                        <p class="mb-1">
+                                            <strong>Location:</strong>
+                                            @(string.IsNullOrWhiteSpace(selectedDeleteUnit.Location)
+                                                ? "Not specified"
+                                                : selectedDeleteUnit.Location)
+                                        </p>
+
+                                        <p class="mb-0">
+                                            <strong>Created:</strong>
+                                            @selectedDeleteUnit.CreatedAt.ToLocalTime()
+                                        </p>
+                                    </div>
+                                </div>
+
+                                <button class="btn btn-danger mt-3"
+                                        @onclick="DeleteSelectedUnitAsync"
+                                        disabled="@isDeletingUnit">
+                                    @(isDeletingUnit ? "Deleting..." : "Delete Unit")
+                                </button>
+                            }
+
+                            @if (!string.IsNullOrWhiteSpace(deleteUnitMessage))
+                            {
+                                <div class="alert alert-info mt-3">
+                                    @deleteUnitMessage
+                                </div>
+                            }
+                        </div>
+                    </div>
+                </div>
             </div>
         </div>
     </div>
@@ -228,6 +301,7 @@ else
     List<AccountDto> accounts = new();
 
     List<AccountDto> dealerAccounts = new();
+    List<UnitDto> unitsForDeletion = new();
 
     // create account model
     CreateAccountDto createAccountModel = new();
@@ -245,6 +319,16 @@ else
     string assignUnitName = "";
     string assignLocation = "";
     string assignAccountFilter = "All";
+
+    
+    Guid? selectedDeleteUnitId;
+    bool isDeletingUnit;
+    string deleteUnitMessage = "";
+
+    UnitDto? selectedDeleteUnit =>
+        selectedDeleteUnitId.HasValue
+            ? unitsForDeletion.FirstOrDefault(u => u.Id == selectedDeleteUnitId.Value)
+            : null;
 
     IEnumerable<AccountDto> FilteredAccounts =>
         assignAccountFilter switch
@@ -323,6 +407,8 @@ else
             dealers = await Api.GetDealersAsync();
             accounts = await Api.GetAccountsAsync();
             dealerAccounts = accounts.Where(a => a.Role == AccountRole.Dealer).ToList();
+
+            unitsForDeletion = await Api.GetUnitsAsync();
         }
         catch (HttpRequestException ex)
         {
@@ -508,6 +594,50 @@ else
         finally
         {
             isProcessingRemove = false;
+            StateHasChanged();
+        }
+    }
+
+    async Task DeleteSelectedUnitAsync()
+    {
+        if (!selectedDeleteUnitId.HasValue)
+            return;
+
+        var unit = selectedDeleteUnit;
+
+        var confirmed = await JS.InvokeAsync<bool>(
+            "confirm",
+            $"Are you sure you want to permanently delete unit {unit?.MacAddress}? " +
+            "All measurement data for this unit will also be deleted.");
+
+        if (!confirmed)
+            return;
+
+        isDeletingUnit = true;
+        deleteUnitMessage = "";
+
+        try
+        {
+            await Api.DeleteUnitAsync(selectedDeleteUnitId.Value);
+
+            unitsForDeletion.RemoveAll(u => u.Id == selectedDeleteUnitId.Value);
+            selectedDeleteUnitId = null;
+
+            deleteUnitMessage = unit is null
+                ? "Unit deleted."
+                : $"Unit {unit.MacAddress} was deleted.";
+        }
+        catch (HttpRequestException ex)
+        {
+            deleteUnitMessage = ex.Message;
+        }
+        catch (Exception ex)
+        {
+            deleteUnitMessage = ex.Message;
+        }
+        finally
+        {
+            isDeletingUnit = false;
             StateHasChanged();
         }
     }

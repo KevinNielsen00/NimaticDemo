@@ -220,4 +220,19 @@ public class AdminController : ControllerBase
 
         return NoContent();
     }
+
+    [HttpDelete("units/{unitId:guid}")]
+    public async Task<IActionResult> DeleteUnit(Guid unitId)
+    {
+        var unit = await _db.Units
+            .FirstOrDefaultAsync(u => u.Id == unitId);
+
+        if (unit is null)
+            return NotFound("Unit not found.");
+
+        _db.Units.Remove(unit);
+        await _db.SaveChangesAsync();
+
+        return NoContent();
+    }
 }

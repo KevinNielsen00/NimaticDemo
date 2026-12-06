@@ -152,4 +152,12 @@ public class ApiService
 
         response.EnsureSuccessStatusCode();
     }
+
+    public async Task DeleteUnitAsync(Guid unitId)
+    {
+        var response = await _httpClient.DeleteAsync(
+            $"{BackendBase}api/admin/units/{unitId}");
+
+        response.EnsureSuccessStatusCode();
+    }
 }

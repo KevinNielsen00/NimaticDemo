@@ -36,7 +36,10 @@ public class UnitsController : ControllerBase
                 Id = u.Id,
                 MacAddress = u.MacAddress,
                 UnitName = u.UnitName,
-                Location = u.Location
+                Location = u.Location,
+                AccountId = u.AccountId,
+                CustomerId = u.CustomerId,
+                CreatedAt = u.CreatedAt
             })
             .ToListAsync();
 
