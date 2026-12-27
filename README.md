@@ -1,5 +1,12 @@
 # NimaticDemo
 
+## Automatiserede tests
+
+Se [testvejledningen](tests/README.md) for de lokale MQTT-, database-, API- og
+frontend-tests. Kør de hurtige kontroller med `./tests/Run-Checks.ps1` i
+PowerShell. Integrationstests anvender en separat loopback-testdatabase og
+MQTT-broker, ikke det normale deploymentmiljø.
+
 Et demo-projekt bygget med **ASP.NET Core Web API** og en **Razor frontend**.
 Projektet demonstrerer en simpel fullstack-opsætning med backend API og frontend UI.
 

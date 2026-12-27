@@ -18,4 +18,5 @@ public class Unit
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 
     public List<Measurement> Measurements { get; set; } = new();
+    public UnitDeviceState? DeviceState { get; set; }
 }

@@ -8,8 +8,11 @@ public class ApiService
 {
     private readonly HttpClient _httpClient;
 
-    // Explicit backend base so frontend (served on another port) calls backend directly.
-    private const string BackendBase = "http://91.98.30.56:5000/";
+    // Both REST and SignalR use the configured backend, including local development overrides.
+    private string BackendBase => _httpClient.BaseAddress?.AbsoluteUri
+        ?? throw new InvalidOperationException("The backend base address is not configured.");
+
+    public Uri MeasurementHubUri => new(new Uri(BackendBase), "measurementHub");
 
     public ApiService(HttpClient httpClient)
     {
@@ -38,6 +41,16 @@ public class ApiService
     {
         return await _httpClient.GetFromJsonAsync<List<MeasurementDto>>(BackendBase + $"api/units/{unitId}/measurements")
                ?? new List<MeasurementDto>();
+    }
+
+    public async Task<UnitDeviceStatusDto?> GetDeviceStatusAsync(Guid unitId)
+    {
+        return await _httpClient.GetFromJsonAsync<UnitDeviceStatusDto>(BackendBase + $"api/units/{unitId}/device-status");
+    }
+
+    public async Task<UnitDeviceConfigurationDto?> GetDeviceConfigurationAsync(Guid unitId)
+    {
+        return await _httpClient.GetFromJsonAsync<UnitDeviceConfigurationDto>(BackendBase + $"api/units/{unitId}/device-configuration");
     }
 
     public async Task<SettingsDto?> GetSettingsAsync()

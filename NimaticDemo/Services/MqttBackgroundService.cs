@@ -5,8 +5,6 @@ using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using MQTTnet;
 using System.Text;
-using System.Text.Json;
-using System.Text.RegularExpressions;
 
 namespace Backend.Services;
 
@@ -39,6 +37,7 @@ public class MqttBackgroundService : BackgroundService
         {
             try
             {
+                var receivedAt = DateTime.UtcNow;
                 var payloadString = Encoding.UTF8.GetString(e.ApplicationMessage.Payload);
 
                 _logger.LogInformation(
@@ -46,21 +45,13 @@ public class MqttBackgroundService : BackgroundService
                     e.ApplicationMessage.Topic,
                     payloadString);
 
-                payloadString = FixInvalidDevicePayload(payloadString);
-
-                _logger.LogInformation(
-                    "Fixed payload: {Payload}",
-                    payloadString);
-
-                var payload = JsonSerializer.Deserialize<MqttPayload>(payloadString);
-
-                if (payload is null || string.IsNullOrWhiteSpace(payload.GetMacAddress()))
+                if (!MqttPayloadParser.TryParse(payloadString, e.ApplicationMessage.Topic, out var payload, out var error))
                 {
-                    _logger.LogWarning("Invalid payload received.");
+                    _logger.LogWarning("Invalid MQTT payload on topic {Topic}: {Reason}", e.ApplicationMessage.Topic, error);
                     return;
                 }
 
-                await SaveMeasurementAsync(payload, stoppingToken);
+                await SaveMeasurementAsync(payload, payloadString, receivedAt, stoppingToken);
             }
             catch (Exception ex)
             {
@@ -69,11 +60,12 @@ public class MqttBackgroundService : BackgroundService
         };
 
         var broker = _configuration["Mqtt:Broker"] ?? "localhost";
+        var port = _configuration.GetValue<int?>("Mqtt:Port") ?? 1883;
         var username = _configuration["Mqtt:Username"];
         var password = _configuration["Mqtt:Password"];
 
         var optionsBuilder = new MqttClientOptionsBuilder()
-            .WithTcpServer(broker, 1883);
+            .WithTcpServer(broker, port);
 
         if (!string.IsNullOrWhiteSpace(username))
         {
@@ -88,10 +80,11 @@ public class MqttBackgroundService : BackgroundService
             "Connected to MQTT broker: {Broker}",
             broker);
 
-        await _mqttClient.SubscribeAsync("IOT", cancellationToken: stoppingToken);
+        // IOT/# matches both IOT itself and all subtopics. Overlapping
+        // subscriptions may deliver a legacy IOT publication twice.
         await _mqttClient.SubscribeAsync("IOT/#", cancellationToken: stoppingToken);
 
-        _logger.LogInformation("Subscribed to topics: IOT and IOT/#");
+        _logger.LogInformation("Subscribed to topic: IOT/#");
 
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -101,6 +94,8 @@ public class MqttBackgroundService : BackgroundService
 
     private async Task SaveMeasurementAsync(
         MqttPayload payload,
+        string rawPayload,
+        DateTime receivedAt,
         CancellationToken cancellationToken)
     {
         using var scope = _scopeFactory.CreateScope();
@@ -117,6 +112,8 @@ public class MqttBackgroundService : BackgroundService
             .FirstOrDefaultAsync(
                 u => u.MacAddress == mac,
                 cancellationToken);
+
+        var isNewUnit = unit is null;
 
         if (unit is null)
         {
@@ -151,40 +148,27 @@ public class MqttBackgroundService : BackgroundService
                 AccountId = adminAccountId,
                 MacAddress = mac,
                 UnitName = $"Unit-{mac}",
-                CreatedAt = DateTime.UtcNow
+                CreatedAt = receivedAt
             };
 
             db.Units.Add(unit);
-
-            await db.SaveChangesAsync(cancellationToken);
-
-            _logger.LogInformation(
-                "SIGNALR TEST - Sending MeasurementUpdated for UnitId: {UnitId}",
-                unit.Id);
-            await _hubContext.Clients.All.SendAsync(
-                "MeasurementUpdated",
-                unit.Id,
-                cancellationToken);
-
-            _logger.LogInformation(
-                "New unit auto-created and linked to admin. MAC: {Mac}",
-                mac);
         }
 
-        var measurement = new Measurement
-        {
-            UnitId = unit.Id,
-            Depth = payload.L,
-            Restarts = payload.C,
-            Battery = payload.P,
-            Temperature = payload.T,
-            MeasuredAt = DateTime.UtcNow
-        };
+        db.Measurements.Add(MqttTelemetryMapper.CreateMeasurement(unit.Id, payload, receivedAt));
 
-        db.Measurements.Add(measurement);
+        var state = await db.UnitDeviceStates.FindAsync(new object[] { unit.Id }, cancellationToken);
+        if (state is null)
+        {
+            state = new UnitDeviceState { UnitId = unit.Id };
+            db.UnitDeviceStates.Add(state);
+        }
+
+        MqttTelemetryMapper.UpdateDeviceState(state, payload, rawPayload, receivedAt);
 
         await db.SaveChangesAsync(cancellationToken);
 
+        if (isNewUnit)
+            _logger.LogInformation("New unit auto-created and linked to admin. MAC: {Mac}", mac);
 
         _logger.LogInformation(
             "SIGNALR TEST - Sending MeasurementUpdated for UnitId: {UnitId}",
@@ -200,11 +184,4 @@ public class MqttBackgroundService : BackgroundService
             mac);
     }
 
-    private static string FixInvalidDevicePayload(string payload)
-    {
-        return Regex.Replace(
-            payload,
-            "\"D\"\\s*:\\s*([A-Fa-f0-9]+)",
-            "\"D\":\"$1\"");
-    }
 }

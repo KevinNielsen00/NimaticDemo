@@ -14,6 +14,7 @@ public class AppDbContext : DbContext
     public DbSet<Customer> Customers => Set<Customer>();
     public DbSet<Unit> Units => Set<Unit>();
     public DbSet<Measurement> Measurements => Set<Measurement>();
+    public DbSet<UnitDeviceState> UnitDeviceStates => Set<UnitDeviceState>();
     public DbSet<UserSettings> UserSettings => Set<UserSettings>();
     public DbSet<NotificationSettings> NotificationSettings => Set<NotificationSettings>();
 
@@ -61,6 +62,20 @@ public class AppDbContext : DbContext
 
         modelBuilder.Entity<Measurement>()
             .HasIndex(m => new { m.UnitId, m.MeasuredAt });
+
+        modelBuilder.Entity<UnitDeviceState>(state =>
+        {
+            state.HasKey(s => s.UnitId);
+            state.Property(s => s.UnitId).ValueGeneratedNever();
+
+            state.HasOne(s => s.Unit)
+                .WithOne(u => u.DeviceState)
+                .HasForeignKey<UnitDeviceState>(s => s.UnitId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            state.Property(s => s.ModeConfiguration).HasColumnType("jsonb");
+            state.Property(s => s.TimingConfiguration).HasColumnType("jsonb");
+        });
 
         modelBuilder.Entity<UserSettings>()
             .HasOne(s => s.Account)

@@ -7,7 +7,7 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 
 var builder = WebApplication.CreateBuilder(args);
-var keysFolder = "/keys"; 
+var keysFolder = builder.Configuration["DataProtection:KeysPath"] ?? "/keys";
 Directory.CreateDirectory(keysFolder);
 
 builder.Services.AddDataProtection()
@@ -18,10 +18,14 @@ builder.Services.AddDataProtection()
 builder.Services.AddRazorComponents()
     .AddInteractiveServerComponents();
 
+var backendBaseUrl = builder.Configuration["Backend:BaseUrl"]
+    ?? throw new InvalidOperationException("Backend:BaseUrl is missing.");
+var backendBaseUri = new Uri(backendBaseUrl.TrimEnd('/') + "/", UriKind.Absolute);
+
 builder.Services.AddScoped(sp =>
     new HttpClient
     {
-        BaseAddress = new Uri("http://91.98.30.56:5000/")
+        BaseAddress = backendBaseUri
     });
 
 builder.Services.AddScoped<ApiService>();

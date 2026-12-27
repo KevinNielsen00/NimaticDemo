@@ -1,4 +1,12 @@
 <Solution>
   <Project Path="Frontend/Frontend.csproj" />
   <Project Path="NimaticDemo/Backend.csproj" />
+  <Folder Name="/Tests/">
+    <Project Path="tests/Nimatic.Parser.Checks/Nimatic.Parser.Checks.csproj" />
+    <Project Path="tests/Nimatic.Telemetry.Checks/Nimatic.Telemetry.Checks.csproj" />
+    <Project Path="tests/Nimatic.Frontend.Checks/Nimatic.Frontend.Checks.csproj" />
+    <Project Path="tests/Nimatic.Database.Checks/Nimatic.Database.Checks.csproj" />
+    <Project Path="tests/Nimatic.Api.Checks/Nimatic.Api.Checks.csproj" />
+    <Project Path="tests/Nimatic.EndToEnd.Checks/Nimatic.EndToEnd.Checks.csproj" />
+  </Folder>
 </Solution>

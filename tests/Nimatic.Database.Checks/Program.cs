@@ -1,0 +1,126 @@
+using System.Reflection;
+using System.Security.Claims;
+using Backend.Controllers;
+using Backend.Data;
+using Backend.Models;
+using Backend.Services;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
+
+await using var testDatabase = await LocalTestDatabase.CreateAsync();
+var connection = testDatabase.ConnectionString;
+const string previousMigration = "20261018210819_AddUnitCustomerId";
+const string newMigration = "20261227222940_AddMqttDeviceTelemetry";
+const string mac = "82C93FE80300";
+const string newMac = "AABBCCDDEEFF";
+const string legacy = """{"L":27,"C":6,"P":3.3,"T":19.2,"D":"82C93FE80300"}""";
+const string full = """{"L":33,"C":5,"P":3.4,"T":23.5,"CSQ":20,"R":0,"D":"82C93FE80300","M":[1,0,1,5,0,1,0,110,9,10,0.5],"TS":[1,43200,110,900,15768000,110]}""";
+int passed = 0; long tableCount = 0;
+void Check(string name, bool condition)
+{
+    if (!condition) throw new Exception($"FAIL {name}");
+    Console.WriteLine($"PASS {name}");
+    passed++;
+}
+var oldId = Guid.NewGuid();
+var oldMeasurementId = Guid.NewGuid();
+var adminId = Guid.NewGuid();
+var receivedAt = new DateTime(2026,12,27,10,0,0,DateTimeKind.Utc);
+
+// Fail closed before any database mutation: only the named empty test database.
+await using (var probe = new NpgsqlConnection(connection))
+{
+    await probe.OpenAsync();
+    await using var target = new NpgsqlCommand("SELECT current_database(), current_user, (SELECT count(*) FROM information_schema.tables WHERE table_schema='public')",probe);
+    await using var reader = await target.ExecuteReaderAsync();
+    await reader.ReadAsync();
+    Check("Verified isolated test database and user",reader.GetString(0)==testDatabase.Name && reader.GetString(1)=="nimatic_test");
+    tableCount=reader.GetInt64(2); await reader.CloseAsync(); if(tableCount>0){ await using var emptyRows = new NpgsqlCommand("""SELECT (SELECT count(*) FROM "Units")+(SELECT count(*) FROM "Measurements")+(SELECT count(*) FROM "Accounts")""",probe); Check("Prepared test database has no business rows",Convert.ToInt64(await emptyRows.ExecuteScalarAsync())==0); } else Check("Test database initially empty",true);
+}
+var options = new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(connection).Options;
+await using (var baseline = new AppDbContext(options))
+{
+    var applied = (await baseline.Database.GetAppliedMigrationsAsync()).ToArray(); Check("Empty schema or prepared baseline only", (tableCount==0 && applied.Length==0) || (tableCount>0 && applied.LastOrDefault()==previousMigration)); await baseline.GetService<IMigrator>().MigrateAsync(previousMigration);
+    Check("All earlier migrations applied", (await baseline.Database.GetAppliedMigrationsAsync()).Last()==previousMigration);
+    // Insert via the old schema before the new nullable fields exist.
+    await baseline.Database.ExecuteSqlInterpolatedAsync($"""INSERT INTO "Units" ("Id","MacAddress","CreatedAt","AccountId") VALUES ({oldId},{mac},{receivedAt},NULL)""");
+    await baseline.Database.ExecuteSqlInterpolatedAsync($"""INSERT INTO "Measurements" ("Id","UnitId","Battery","Depth","MeasuredAt","Restarts","Temperature") VALUES ({oldMeasurementId},{oldId},{3.6m},{44},{receivedAt},{1},{21.5m})""");
+    await baseline.Database.MigrateAsync();
+    Check("Telemetry migration applied", (await baseline.Database.GetAppliedMigrationsAsync()).Last()==newMigration);
+}
+await using (var verification = new AppDbContext(options))
+{
+    var m=await verification.Measurements.SingleAsync(x=>x.Id==oldMeasurementId);
+    Check("Existing measurement preserved after migration",m.UnitId==oldId && m.Depth==44 && m.Battery==3.6m && m.Temperature==21.5m && m.Restarts==1);
+    Check("Existing optional fields remain null",m.SignalQuality==null && m.NetworkRegistrationSeconds==null && m.RunMode==null && m.NextSleepSeconds==null);
+    Check("Existing unit preserved and no fabricated state",await verification.Units.AnyAsync(x=>x.Id==oldId) && !await verification.UnitDeviceStates.AnyAsync());
+    verification.Accounts.Add(new Account{Id=adminId,Name="Integration test",Email="test@invalid.example",PasswordHash="not-a-login-password",Role=AccountRole.Admin});
+    await verification.SaveChangesAsync();
+}
+var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>{["AdminAccountId"]=adminId.ToString()}).Build();
+var services = new ServiceCollection();
+services.AddSingleton<IConfiguration>(configuration);
+services.AddLogging();
+services.AddDbContext<AppDbContext>(o=>o.UseNpgsql(connection));
+services.AddSignalR();
+services.AddScoped<EmailService>();
+services.AddSingleton<MqttBackgroundService>();
+await using var provider=services.BuildServiceProvider();
+var mqtt=provider.GetRequiredService<MqttBackgroundService>();
+var save=typeof(MqttBackgroundService).GetMethod("SaveMeasurementAsync",BindingFlags.Instance|BindingFlags.NonPublic) ?? throw new Exception("Save method unavailable");
+async Task Send(string json,string topic,DateTime time)
+{
+    if(!MqttPayloadParser.TryParse(json,topic,out var payload,out var error)) throw new Exception(error);
+    await (Task)(save.Invoke(mqtt,new object[]{payload,json,time,CancellationToken.None}) ?? throw new Exception("No task"));
+}
+await Send(full,"IOT/"+mac,receivedAt.AddMinutes(1));
+await using (var db=new AppDbContext(options))
+{
+    var m=await db.Measurements.SingleAsync(x=>x.UnitId==oldId && x.MeasuredAt==receivedAt.AddMinutes(1));
+    var state=await db.UnitDeviceStates.SingleAsync(x=>x.UnitId==oldId);
+    Check("New MQTT payload persisted from ingestion path",m.Depth==33 && m.SignalQuality==20 && m.NetworkRegistrationSeconds==0 && m.RunMode==1 && m.NextSleepSeconds==110);
+    Check("Device state stored exactly once",state.RunMode==1 && state.NextSleepSeconds==110 && state.FirmwareEpoch==9 && state.LastSeenAt==receivedAt.AddMinutes(1) && state.LastPayload==full);
+    using var mode=System.Text.Json.JsonDocument.Parse(state.ModeConfiguration!);
+    using var timing=System.Text.Json.JsonDocument.Parse(state.TimingConfiguration!);
+    Check("PostgreSQL JSONB round-trips both arrays",mode.RootElement.GetArrayLength()==11 && mode.RootElement[10].GetDecimal()==0.5m && timing.RootElement[5].GetInt32()==110);
+}
+await Send(legacy,"IOT",receivedAt.AddMinutes(2));
+await Send(full,"IOT/"+mac,receivedAt.AddSeconds(90));
+await using (var db=new AppDbContext(options))
+{
+    var m=await db.Measurements.SingleAsync(x=>x.UnitId==oldId && x.MeasuredAt==receivedAt.AddMinutes(2));
+    var state=await db.UnitDeviceStates.SingleAsync(x=>x.UnitId==oldId);
+    Check("Legacy payload stored without invented values",m.Depth==27 && m.SignalQuality==null && m.RunMode==null && m.NextSleepSeconds==null);
+    Check("Last known configuration retained on legacy message",state.FirmwareEpoch==9 && state.ModeConfiguration!=null && state.TimingConfiguration!=null);
+    Check("Older event does not overwrite recent state",state.LastSeenAt==receivedAt.AddMinutes(2) && state.LastPayload==legacy);
+    Check("All four historical measurements retained",await db.Measurements.CountAsync(x=>x.UnitId==oldId)==4);
+}
+await Send(full.Replace(mac,newMac),"IOT/"+newMac,receivedAt.AddMinutes(3));
+Guid newId;
+await using (var db=new AppDbContext(options))
+{
+    var unit=await db.Units.SingleAsync(x=>x.MacAddress==newMac);
+    newId=unit.Id;
+    Check("New hardware automatically registered to test admin",unit.AccountId==adminId);
+    Check("Initial measurement and state created",await db.Measurements.CountAsync(x=>x.UnitId==newId)==1 && await db.UnitDeviceStates.CountAsync(x=>x.UnitId==newId)==1);
+    // Test existing history deletion endpoint directly through an authenticated admin context.
+    var controller=new UnitsController(db){ControllerContext=new ControllerContext{HttpContext=new DefaultHttpContext{User=new ClaimsPrincipal(new ClaimsIdentity(new[]{new Claim(ClaimTypes.NameIdentifier,adminId.ToString()),new Claim(ClaimTypes.Role,"Admin")},"IntegrationTest"))}}};
+    Check("History delete returns success",await controller.DeleteMeasurements(oldId) is OkObjectResult);
+}
+await using (var db=new AppDbContext(options))
+{
+    var state=await db.UnitDeviceStates.SingleAsync(x=>x.UnitId==oldId);
+    Check("History delete clears measurements and raw payload while preserving configuration", !await db.Measurements.AnyAsync(x=>x.UnitId==oldId) && state.LastPayload==null && state.FirmwareEpoch==9 && state.ModeConfiguration!=null);
+    Check("Other unit measurements unaffected",await db.Measurements.CountAsync(x=>x.UnitId==newId)==1);
+    await db.Units.Where(u=>u.Id==newId).ExecuteDeleteAsync();
+    Check("Unit deletion cascades to measurement and state",!await db.Measurements.AnyAsync(x=>x.UnitId==newId) && !await db.UnitDeviceStates.AnyAsync(x=>x.UnitId==newId));
+}
+Console.WriteLine($"Integration checks passed: {passed}");
+
+

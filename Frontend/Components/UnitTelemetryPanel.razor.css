@@ -1,0 +1,21 @@
+.signal-bars {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 3px;
+    height: 23px;
+    color: var(--bs-secondary-color);
+}
+
+.signal-bar {
+    background: var(--bs-secondary-bg);
+    width: 5px;
+    border-radius: 2px;
+}
+
+.signal-bar.active {
+    background: currentColor;
+}
+
+summary {
+    cursor: pointer;
+}

@@ -87,7 +87,7 @@ else
 
             // start hub after initial load
             hubConnection = new HubConnectionBuilder()
-                .WithUrl("http://91.98.30.56:5000/measurementHub", options => { options.AccessTokenProvider = () => Task.FromResult(token.Trim('"')); })
+                .WithUrl(ApiService.MeasurementHubUri, options => { options.AccessTokenProvider = () => Task.FromResult<string?>(token?.Trim('"')); })
                 .WithAutomaticReconnect()
                 .Build();
 

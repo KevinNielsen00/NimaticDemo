@@ -25,7 +25,7 @@ public class UnitsController : ControllerBase
     [HttpGet]
     public async Task<IActionResult> GetUnits()
     {
-        var query = GetAccessibleUnitsQuery();
+        var query = GetAccessibleUnitsQuery(await GetCurrentAccountAsync());
 
         if (query == null)
             return Unauthorized();
@@ -49,7 +49,7 @@ public class UnitsController : ControllerBase
     [HttpGet("{unitId:guid}")]
     public async Task<IActionResult> GetUnitById(Guid unitId)
     {
-        var query = GetAccessibleUnitsQuery();
+        var query = GetAccessibleUnitsQuery(await GetCurrentAccountAsync());
 
         if (query == null)
             return Unauthorized();
@@ -71,10 +71,84 @@ public class UnitsController : ControllerBase
         return Ok(unit);
     }
 
+    [HttpGet("{unitId:guid}/device-status")]
+    public async Task<IActionResult> GetDeviceStatus(Guid unitId)
+    {
+        var query = GetAccessibleUnitsQuery(await GetCurrentAccountAsync());
+        if (query is null)
+            return Unauthorized();
+
+        var status = await query
+            .Where(u => u.Id == unitId)
+            .Select(u => new UnitDeviceStatusDto
+            {
+                UnitId = u.Id,
+                LastSeenAt = u.DeviceState != null
+                    ? u.DeviceState.LastSeenAt
+                    : u.Measurements.Max(m => (DateTime?)m.MeasuredAt),
+                RunMode = u.DeviceState != null ? u.DeviceState.RunMode : null,
+                NextSleepSeconds = u.DeviceState != null ? u.DeviceState.NextSleepSeconds : null
+            })
+            .SingleOrDefaultAsync();
+
+        if (status is null)
+            return NotFound("Unit not found.");
+
+        if (status.LastSeenAt is DateTime lastSeen && status.NextSleepSeconds is >= 0)
+            status.ExpectedNextWakeAt = lastSeen.AddSeconds(status.NextSleepSeconds.Value);
+
+        return Ok(status);
+    }
+
+    [Authorize(Roles = "Admin,Dealer")]
+    [HttpGet("{unitId:guid}/device-configuration")]
+    public async Task<IActionResult> GetDeviceConfiguration(Guid unitId)
+    {
+        var account = await GetCurrentAccountAsync();
+        if (account is null)
+            return Unauthorized();
+
+        // Check the current database role too, rather than relying solely on a potentially stale JWT.
+        if (account.Role is not (AccountRole.Admin or AccountRole.Dealer) ||
+            !User.IsInRole(account.Role.ToString()))
+            return Forbid();
+
+        var query = GetAccessibleUnitsQuery(account);
+        if (query is null)
+            return Unauthorized();
+
+        var configuration = await query
+            .Where(u => u.Id == unitId)
+            .Select(u => new
+            {
+                UnitId = u.Id,
+                FirmwareEpoch = u.DeviceState != null ? u.DeviceState.FirmwareEpoch : null,
+                ModeConfiguration = u.DeviceState != null ? u.DeviceState.ModeConfiguration : null,
+                TimingConfiguration = u.DeviceState != null ? u.DeviceState.TimingConfiguration : null,
+                ModeConfigurationReceivedAt = u.DeviceState != null ? u.DeviceState.ModeConfigurationReceivedAt : null,
+                TimingConfigurationReceivedAt = u.DeviceState != null ? u.DeviceState.TimingConfigurationReceivedAt : null
+            })
+            .SingleOrDefaultAsync();
+
+        if (configuration is null)
+            return NotFound("Unit not found.");
+
+        // Expose only documented configuration fields, never the original raw payload.
+        return Ok(new UnitDeviceConfigurationDto
+        {
+            UnitId = configuration.UnitId,
+            FirmwareEpoch = configuration.FirmwareEpoch,
+            ModeConfigurationReceivedAt = configuration.ModeConfigurationReceivedAt,
+            TimingConfigurationReceivedAt = configuration.TimingConfigurationReceivedAt,
+            ModeConfiguration = DeviceConfigurationMapper.MapMode(configuration.ModeConfiguration),
+            TimingConfiguration = DeviceConfigurationMapper.MapTiming(configuration.TimingConfiguration)
+        });
+    }
+
     [HttpGet("{unitId:guid}/latest")]
     public async Task<IActionResult> GetLatestMeasurement(Guid unitId)
     {
-        var query = GetAccessibleUnitsQuery();
+        var query = GetAccessibleUnitsQuery(await GetCurrentAccountAsync());
 
         if (query == null)
             return Unauthorized();
@@ -93,6 +167,10 @@ public class UnitsController : ControllerBase
                 Restarts = m.Restarts,
                 Battery = m.Battery,
                 Temperature = m.Temperature,
+                SignalQuality = m.SignalQuality,
+                NetworkRegistrationSeconds = m.NetworkRegistrationSeconds,
+                RunMode = m.RunMode,
+                NextSleepSeconds = m.NextSleepSeconds,
                 MeasuredAt = m.MeasuredAt,
                 FillPercentage = Math.Round(
                 BarrelService.CalculateFillPercentage(m.Depth), 1),
@@ -110,7 +188,7 @@ public class UnitsController : ControllerBase
     [HttpGet("{unitId:guid}/measurements")]
     public async Task<IActionResult> GetMeasurements(Guid unitId)
     {
-        var query = GetAccessibleUnitsQuery();
+        var query = GetAccessibleUnitsQuery(await GetCurrentAccountAsync());
 
         if (query == null)
             return Unauthorized();
@@ -130,6 +208,10 @@ public class UnitsController : ControllerBase
                 Restarts = m.Restarts,
                 Battery = m.Battery,
                 Temperature = m.Temperature,
+                SignalQuality = m.SignalQuality,
+                NetworkRegistrationSeconds = m.NetworkRegistrationSeconds,
+                RunMode = m.RunMode,
+                NextSleepSeconds = m.NextSleepSeconds,
                 MeasuredAt = m.MeasuredAt,
                 FillPercentage = Math.Round(
                 BarrelService.CalculateFillPercentage(m.Depth), 1),
@@ -144,7 +226,7 @@ public class UnitsController : ControllerBase
     [HttpDelete("{unitId:guid}/measurements")]
     public async Task<IActionResult> DeleteMeasurements(Guid unitId)
     {
-        var query = GetAccessibleUnitsQuery();
+        var query = GetAccessibleUnitsQuery(await GetCurrentAccountAsync());
 
         if (query == null)
             return Unauthorized();
@@ -154,9 +236,19 @@ public class UnitsController : ControllerBase
         if (!unitExists)
             return NotFound("Unit not found.");
 
+        await using var transaction = await _db.Database.BeginTransactionAsync();
+
         var deletedCount = await _db.Measurements
             .Where(m => m.UnitId == unitId)
             .ExecuteDeleteAsync();
+
+        // The latest raw message contains measurement data too. Keep technical
+        // configuration and last-seen metadata, but clear the retained message.
+        await _db.UnitDeviceStates
+            .Where(s => s.UnitId == unitId)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(s => s.LastPayload, (string?)null));
+
+        await transaction.CommitAsync();
 
         return Ok(new
         {
@@ -247,20 +339,21 @@ public class UnitsController : ControllerBase
         });
     }
 
-    private IQueryable<Unit>? GetAccessibleUnitsQuery()
+    private async Task<Account?> GetCurrentAccountAsync()
     {
         if (!User.Identity?.IsAuthenticated ?? true) return null;
-
-        if (User.IsInRole(nameof(AccountRole.Admin)) || User.IsInRole("Admin"))
-        {
-            return _db.Units.AsQueryable();
-        }
-
         var accountId = GetAccountId();
         if (accountId == null) return null;
 
-        var account = _db.Accounts.AsNoTracking().FirstOrDefault(a => a.Id == accountId.Value);
+        return await _db.Accounts.AsNoTracking().FirstOrDefaultAsync(a => a.Id == accountId.Value);
+    }
+
+    private IQueryable<Unit>? GetAccessibleUnitsQuery(Account? account)
+    {
         if (account == null) return null;
+
+        if (account.Role == AccountRole.Admin && User.IsInRole(nameof(AccountRole.Admin)))
+            return _db.Units.AsQueryable();
 
         if (account.Role == AccountRole.Dealer)
         {

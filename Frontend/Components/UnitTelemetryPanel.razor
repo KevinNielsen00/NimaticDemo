@@ -1,0 +1,138 @@
+<section class="card mb-4 p-3 shadow-sm" aria-label="Device telemetry">
+    <h5 class="mb-3">Device Status</h5>
+
+    @if (!string.IsNullOrEmpty(StatusError))
+    {
+        <div class="alert alert-warning py-2" role="status">@StatusError</div>
+    }
+
+    <div class="row g-3">
+        <div class="col-12 col-sm-6 col-xl-3">
+            <div class="border rounded p-3 h-100">
+                <div class="text-body-secondary small mb-2">Mobile signal</div>
+                <div class="d-flex align-items-center flex-wrap gap-2">
+                    <span class="signal-bars" aria-hidden="true">
+                        @for (int bar = 1; bar <= 5; bar++)
+                        {
+                            <span class="signal-bar @(bar <= TelemetryDisplay.SignalBars(LatestMeasurement?.SignalQuality) ? "active" : "")" style="height:@(bar * 4 + 3)px"></span>
+                        }
+                    </span>
+                    <span class="badge @TelemetryDisplay.SignalBadgeClass(LatestMeasurement?.SignalQuality)">@TelemetryDisplay.SignalLabel(LatestMeasurement?.SignalQuality)</span>
+                </div>
+                <div class="small mt-2">CSQ: @TelemetryDisplay.SignalValue(LatestMeasurement?.SignalQuality)</div>
+            </div>
+        </div>
+        <div class="col-12 col-sm-6 col-xl-3">
+            <div class="border rounded p-3 h-100">
+                <div class="text-body-secondary small mb-2">Reported mode</div>
+                <div class="fw-semibold">@TelemetryDisplay.ModeLabel(Status?.RunMode)</div>
+                <div class="small mt-2">Sleep: @TelemetryDisplay.Duration(Status?.NextSleepSeconds)</div>
+            </div>
+        </div>
+        <div class="col-12 col-sm-6 col-xl-3">
+            <div class="border rounded p-3 h-100">
+                <div class="text-body-secondary small mb-2">Last communication</div>
+                <div class="fw-semibold">@DisplayTime(LastSeenTime)</div>
+            </div>
+        </div>
+        <div class="col-12 col-sm-6 col-xl-3">
+            <div class="border rounded p-3 h-100">
+                <div class="text-body-secondary small mb-2">Estimated next wake</div>
+                <div class="fw-semibold">@DisplayTime(ExpectedWakeTime)</div>
+                <div class="small text-body-secondary mt-2">A wake may not send a measurement.</div>
+            </div>
+        </div>
+    </div>
+</section>
+
+@if (CanViewConfiguration)
+{
+    <details class="card mb-4 p-3 shadow-sm">
+        <summary class="fw-semibold">Technical device information</summary>
+        @if (!string.IsNullOrEmpty(ConfigurationError))
+        {
+            <div class="alert alert-warning mt-3 mb-0" role="status">@ConfigurationError</div>
+        }
+        else
+        {
+            <dl class="row mb-0 mt-3">
+                <dt class="col-sm-6">Firmware epoch (last reported)</dt>
+                <dd class="col-sm-6">@Number(Configuration?.FirmwareEpoch)</dd>
+                <dt class="col-sm-6">Network registration time</dt>
+                <dd class="col-sm-6">@TelemetryDisplay.Duration(LatestMeasurement?.NetworkRegistrationSeconds)</dd>
+            </dl>
+
+            <div class="row g-3 mt-1">
+                <div class="col-lg-6">
+                    <div class="border rounded p-3 h-100">
+                        <h6>Last reported mode configuration</h6>
+                        @if (Configuration?.ModeConfiguration is { } mode)
+                        {
+                            <p class="small text-body-secondary">Received: @DisplayTime(ModeConfigurationTime)</p>
+                            <dl class="row mb-0 small">
+                                <dt class="col-sm-7">Run mode</dt><dd class="col-sm-5">@TelemetryDisplay.ModeLabel(mode.RunMode)</dd>
+                                <dt class="col-sm-7">Shorttest</dt><dd class="col-sm-5">@TelemetryDisplay.Flag(mode.ShortTest)</dd>
+                                <dt class="col-sm-7">Auto-short after power</dt><dd class="col-sm-5">@TelemetryDisplay.Flag(mode.AutoShortAfterPower)</dd>
+                                <dt class="col-sm-7">Auto-short runs</dt><dd class="col-sm-5">@Number(mode.AutoShortRuns)</dd>
+                                <dt class="col-sm-7">Debug</dt><dd class="col-sm-5">@TelemetryDisplay.Flag(mode.EnableDebug)</dd>
+                                <dt class="col-sm-7">Serial log</dt><dd class="col-sm-5">@TelemetryDisplay.Flag(mode.EnableSerialLog)</dd>
+                                <dt class="col-sm-7">Force modem NV clear</dt><dd class="col-sm-5">@TelemetryDisplay.Flag(mode.ForceClearMastNv)</dd>
+                                <dt class="col-sm-7">Fast MAST timeout</dt><dd class="col-sm-5">@TelemetryDisplay.Duration(mode.FastMastTimeoutSeconds)</dd>
+                                <dt class="col-sm-7">Firmware epoch</dt><dd class="col-sm-5">@Number(mode.FirmwareEpoch)</dd>
+                                <dt class="col-sm-7">Distance change threshold</dt><dd class="col-sm-5">@Number(mode.DistanceDeltaMm, " mm")</dd>
+                                <dt class="col-sm-7">Temperature change threshold</dt><dd class="col-sm-5">@Number(mode.TemperatureDeltaC, " °C")</dd>
+                            </dl>
+                        }
+                        else
+                        {
+                            <p class="text-body-secondary small mb-0">No mode configuration reported.</p>
+                        }
+                    </div>
+                </div>
+                <div class="col-lg-6">
+                    <div class="border rounded p-3 h-100">
+                        <h6>Last reported sleep configuration</h6>
+                        @if (Configuration?.TimingConfiguration is { } timing)
+                        {
+                            <p class="small text-body-secondary">Received: @DisplayTime(TimingConfigurationTime)</p>
+                            <dl class="row mb-0 small">
+                                <dt class="col-sm-7">Wakes before forced upload</dt><dd class="col-sm-5">@Number(timing.MaxReboot)</dd>
+                                <dt class="col-sm-7">Normal sleep</dt><dd class="col-sm-5">@TelemetryDisplay.Duration(timing.NormalSleepSeconds)</dd>
+                                <dt class="col-sm-7">Short sleep</dt><dd class="col-sm-5">@TelemetryDisplay.Duration(timing.ShortSleepSeconds)</dd>
+                                <dt class="col-sm-7">Backoff sleep</dt><dd class="col-sm-5">@TelemetryDisplay.Duration(timing.BackoffSleepSeconds)</dd>
+                                <dt class="col-sm-7">Long sleep</dt><dd class="col-sm-5">@TelemetryDisplay.Duration(timing.LongSleepSeconds)</dd>
+                                <dt class="col-sm-7">Sleep in configuration report</dt><dd class="col-sm-5">@TelemetryDisplay.Duration(timing.CurrentSleepSeconds)</dd>
+                            </dl>
+                        }
+                        else
+                        {
+                            <p class="text-body-secondary small mb-0">No sleep configuration reported.</p>
+                        }
+                    </div>
+                </div>
+            </div>
+        }
+    </details>
+}
+
+@code {
+    [Parameter] public MeasurementDto? LatestMeasurement { get; set; }
+    [Parameter] public UnitDeviceStatusDto? Status { get; set; }
+    [Parameter] public UnitDeviceConfigurationDto? Configuration { get; set; }
+    [Parameter] public bool CanViewConfiguration { get; set; }
+    [Parameter] public string? StatusError { get; set; }
+    [Parameter] public string? ConfigurationError { get; set; }
+    [Parameter] public string? LastSeenTime { get; set; }
+    [Parameter] public string? ExpectedWakeTime { get; set; }
+    [Parameter] public string? ModeConfigurationTime { get; set; }
+    [Parameter] public string? TimingConfigurationTime { get; set; }
+
+    private static string DisplayTime(string? formattedTime) =>
+        string.IsNullOrEmpty(formattedTime) ? "Not reported" : formattedTime;
+
+    private static string Number(int? value, string suffix = "") =>
+        value.HasValue ? $"{value.Value}{suffix}" : "Not reported";
+
+    private static string Number(decimal? value, string suffix) =>
+        value.HasValue ? $"{value.Value:0.##}{suffix}" : "Not reported";
+}

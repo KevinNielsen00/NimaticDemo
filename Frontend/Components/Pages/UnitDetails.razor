@@ -3,12 +3,21 @@
 @rendermode @(new InteractiveServerRenderMode(prerender: false))
 @inject Frontend.Services.ApiService ApiService
 @inject Frontend.Services.AuthService AuthService
+@inject AuthenticationStateProvider AuthStateProvider
 @inject NavigationManager Navigation
 @inject IJSRuntime JS
 @implements IAsyncDisposable
 @using Microsoft.AspNetCore.SignalR.Client
 
-<h3>Unit Details</h3>
+<div class="d-flex align-items-center justify-content-between gap-2 mb-3">
+    <h3 class="mb-0">Unit Details</h3>
+    <button class="btn btn-outline-secondary btn-sm" @onclick="RefreshCurrentAsync" disabled="@(isLoading || isDeleting)">Refresh</button>
+</div>
+
+@if (!string.IsNullOrEmpty(liveUpdateMessage))
+{
+    <div class="alert alert-warning py-2" role="status">@liveUpdateMessage</div>
+}
 
 @if (isLoading)
 {
@@ -20,17 +29,13 @@ else if (!string.IsNullOrWhiteSpace(errorMessage))
         @errorMessage
     </div>
 }
-else if (measurements.Count == 0)
-{
-    <p>No measurements found for this unit.</p>
-}
 else
 {
+    @if (latestMeasurement is not null)
+    {
     <div class="card mb-4 p-3 shadow-sm">
         <h5>Latest Measurement</h5>
 
-        @if (latestMeasurement is not null)
-        {
             <div class="barrel-section mb-3">
                 <div class="barrel">
                     <div class="barrel-fill @GetLevelClass(latestMeasurement.FillPercentage)"
@@ -44,26 +49,43 @@ else
                     <p class="mb-0"><b>Distance:</b> @latestMeasurement.Depth cm</p>
                 </div>
             </div>
-        }
 
-        <p><b>Depth:</b> @latestMeasurement?.Depth</p>
-        <p><b>Restarts:</b> @latestMeasurement?.Restarts</p>
-        <p><b>Battery:</b> @latestMeasurement?.Battery</p>
-        <p><b>Temperature:</b> @(latestMeasurement?.Temperature.ToString("0.0")) °C</p>
+        <p><b>Restarts:</b> @latestMeasurement.Restarts</p>
+        <p><b>Battery:</b> @latestMeasurement.Battery.ToString("0.0") V</p>
+        <p><b>Temperature:</b> @latestMeasurement.Temperature.ToString("0.0") °C</p>
 
         <p>
             <b>Measured At:</b>
             @latestMeasurementTime
         </p>
     </div>
+    }
+
+    <UnitTelemetryPanel LatestMeasurement="latestMeasurement"
+                        Status="deviceStatus"
+                        Configuration="deviceConfiguration"
+                        CanViewConfiguration="canViewTechnicalConfiguration"
+                        StatusError="@statusError"
+                        ConfigurationError="@configurationError"
+                        LastSeenTime="@lastSeenTime"
+                        ExpectedWakeTime="@expectedWakeTime"
+                        ModeConfigurationTime="@modeConfigurationTime"
+                        TimingConfigurationTime="@timingConfigurationTime" />
 
     <h5>Measurement History</h5>
 
+    @if (measurements.Count == 0)
+    {
+        <p>No measurements found for this unit.</p>
+    }
+    else
+    {
+    <p class="small text-body-secondary">Showing up to 100 most recent measurements.</p>
     <div class="mb-3 d-flex gap-2">
         <button class="btn btn-success"
                 @onclick="ExportMeasurementsAsync"
                 disabled="@isExporting">
-            @(isExporting ? "Exporting..." : "Export to Excel")
+            @(isExporting ? "Exporting..." : "Export displayed history (CSV)")
         </button>
 
         <button class="btn btn-danger"
@@ -73,7 +95,8 @@ else
         </button>
     </div>
 
-    <table class="table table-striped">
+    <div class="table-responsive">
+    <table class="table table-striped align-middle">
         <thead>
             <tr>
                 <th>Level</th>
@@ -81,6 +104,13 @@ else
                 <th>Restarts</th>
                 <th>Battery</th>
                 <th>Temperature</th>
+                <th>Mobile signal</th>
+                <th>Mode</th>
+                <th>Sleep</th>
+                @if (canViewTechnicalConfiguration)
+                {
+                    <th>Network registration</th>
+                }
                 <th>Measured At</th>
             </tr>
         </thead>
@@ -93,15 +123,24 @@ else
                             @measurement.FillPercentage.ToString("0")%
                         </span>
                     </td>
-                    <td>@measurement.Depth</td>
+                    <td>@measurement.Depth cm</td>
                     <td>@measurement.Restarts</td>
-                    <td>@measurement.Battery</td>
+                    <td>@measurement.Battery.ToString("0.0") V</td>
                     <td>@measurement.Temperature.ToString("0.0") °C</td>
+                    <td><span class="badge @TelemetryDisplay.SignalBadgeClass(measurement.SignalQuality)">@TelemetryDisplay.SignalLabel(measurement.SignalQuality)</span></td>
+                    <td>@TelemetryDisplay.ModeLabel(measurement.RunMode)</td>
+                    <td>@TelemetryDisplay.Duration(measurement.NextSleepSeconds)</td>
+                    @if (canViewTechnicalConfiguration)
+                    {
+                        <td>@TelemetryDisplay.Duration(measurement.NetworkRegistrationSeconds)</td>
+                    }
                     <td>@measurementTimes.GetValueOrDefault(measurement.MeasuredAt)</td>
                 </tr>
             }
         </tbody>
     </table>
+    </div>
+    }
 }
 
 <style>
@@ -146,94 +185,251 @@ else
 
     private List<MeasurementDto> measurements = new();
     private MeasurementDto? latestMeasurement;
+    private UnitDeviceStatusDto? deviceStatus;
+    private UnitDeviceConfigurationDto? deviceConfiguration;
+    private bool canViewTechnicalConfiguration;
+    private string? statusError;
+    private string? configurationError;
+    private string? lastSeenTime;
+    private string? expectedWakeTime;
+    private string? modeConfigurationTime;
+    private string? timingConfigurationTime;
+    private string? liveUpdateMessage;
 
     private bool isLoading = true;
     private string? errorMessage;
-    private bool loaded;
+    private Guid? loadedUnitId;
+    private bool initializing;
+    private bool disposed;
+    private long refreshVersion;
 
     private HubConnection? hubConnection;
 
     private string latestMeasurementTime = "";
     private Dictionary<DateTime, string> measurementTimes = new();
 
-    protected override async Task OnAfterRenderAsync(bool firstRender)
+    protected override void OnParametersSet()
     {
-        if (!firstRender || loaded)
+        if (loadedUnitId == Id)
             return;
 
-        loaded = true;
-
-        var token = await AuthService.GetTokenAsync();
-
-        if (string.IsNullOrWhiteSpace(token))
-        {
-            Navigation.NavigateTo("/login", forceLoad: true);
-            return;
-        }
-
-        ApiService.SetToken(token);
-
-        await LoadMeasurementsAsync();
-
-        hubConnection = new HubConnectionBuilder()
-            .WithUrl("http://91.98.30.56:5000/measurementHub")
-            .WithAutomaticReconnect()
-            .Build();
-        hubConnection.On<Guid>("MeasurementUpdated", unitId =>
-        {
-            return InvokeAsync(async () =>
-            {
-                if (unitId == Id)
-                {
-                    await LoadMeasurementsAsync();
-                    StateHasChanged();
-                }
-            });
-        });
-
-        await hubConnection.StartAsync();
-
-        await JS.InvokeVoidAsync(
-            "console.log",
-            "MeasurementHub connected from UnitDetails");
-
-        StateHasChanged();
+        // A route change must never display the previous unit's measurements or configuration.
+        refreshVersion++;
+        isLoading = true;
+        errorMessage = null;
+        measurements.Clear();
+        latestMeasurement = null;
+        latestMeasurementTime = "";
+        measurementTimes.Clear();
+        ClearDeviceTelemetry();
     }
 
-    private async Task LoadMeasurementsAsync()
+    protected override async Task OnAfterRenderAsync(bool firstRender)
     {
-        isLoading = true;
+        if (disposed || initializing || loadedUnitId == Id)
+            return;
+
+        initializing = true;
+        var unitId = Id;
+        loadedUnitId = unitId;
+        try
+        {
+            var token = await AuthService.GetTokenAsync();
+            if (string.IsNullOrWhiteSpace(token))
+            {
+                Navigation.NavigateTo("/login", forceLoad: true);
+                return;
+            }
+
+            ApiService.SetToken(token);
+            var authState = await AuthStateProvider.GetAuthenticationStateAsync();
+            canViewTechnicalConfiguration = authState.User.IsInRole("Admin") || authState.User.IsInRole("Dealer");
+
+            await RefreshUnitAsync(unitId);
+
+            if (!disposed && hubConnection is null)
+                await ConnectMeasurementHubAsync(token);
+        }
+        catch (Exception ex)
+        {
+            if (!disposed && Id == unitId)
+            {
+                errorMessage = $"Could not load unit details: {ex.Message}";
+                isLoading = false;
+            }
+        }
+        finally
+        {
+            initializing = false;
+            if (!disposed)
+                StateHasChanged();
+        }
+    }
+
+    private async Task ConnectMeasurementHubAsync(string token)
+    {
+        var connection = new HubConnectionBuilder()
+            .WithUrl(ApiService.MeasurementHubUri, options =>
+                options.AccessTokenProvider = () => Task.FromResult<string?>(token.Trim('"')))
+            .WithAutomaticReconnect()
+            .Build();
+        hubConnection = connection;
+
+        connection.On<Guid>("MeasurementUpdated", unitId => InvokeAsync(async () =>
+        {
+            if (!disposed && unitId == Id)
+                await RefreshUnitAsync(unitId);
+        }));
+        connection.Reconnecting += _ => InvokeAsync(() =>
+        {
+            if (disposed) return;
+            liveUpdateMessage = "Live updates are reconnecting. You can refresh manually.";
+            StateHasChanged();
+        });
+        connection.Reconnected += _ => InvokeAsync(async () =>
+        {
+            if (disposed) return;
+            liveUpdateMessage = null;
+            await RefreshUnitAsync(Id);
+        });
+        connection.Closed += _ => InvokeAsync(() =>
+        {
+            if (disposed) return;
+            liveUpdateMessage = "Live updates disconnected. You can refresh manually.";
+            StateHasChanged();
+        });
+
+        try
+        {
+            await connection.StartAsync();
+            liveUpdateMessage = null;
+        }
+        catch (Exception)
+        {
+            liveUpdateMessage = "Live updates are unavailable. You can refresh manually.";
+            await connection.DisposeAsync();
+            if (ReferenceEquals(hubConnection, connection)) hubConnection = null;
+        }
+    }
+
+    private Task RefreshCurrentAsync() => RefreshUnitAsync(Id);
+
+    private bool IsCurrentRefresh(Guid unitId, long version) =>
+        !disposed && Id == unitId && refreshVersion == version;
+
+    private async Task RefreshUnitAsync(Guid unitId)
+    {
+        if (disposed || unitId != Id) return;
+
+        var version = ++refreshVersion;
         errorMessage = null;
 
         try
         {
-            measurements = await ApiService.GetMeasurementsAsync(Id);
-            latestMeasurement = measurements.FirstOrDefault();
+            var newMeasurements = await ApiService.GetMeasurementsAsync(unitId);
+            if (!IsCurrentRefresh(unitId, version)) return;
 
-            measurementTimes.Clear();
-
-            foreach (var measurement in measurements)
+            var formattedTimes = new Dictionary<DateTime, string>();
+            foreach (var measurement in newMeasurements)
             {
-                measurementTimes[measurement.MeasuredAt] =
+                formattedTimes[measurement.MeasuredAt] =
                     await FormatMeasuredAtAsync(measurement.MeasuredAt);
+                if (!IsCurrentRefresh(unitId, version)) return;
             }
 
-            latestMeasurementTime = latestMeasurement is null
-                ? ""
-                : await FormatMeasuredAtAsync(latestMeasurement.MeasuredAt);
+            measurements = newMeasurements;
+            latestMeasurement = measurements.FirstOrDefault();
+            measurementTimes = formattedTimes;
+            latestMeasurementTime = latestMeasurement is null ? "" : formattedTimes[latestMeasurement.MeasuredAt];
+
+            await LoadDeviceTelemetryAsync(unitId, version);
         }
         catch (Exception ex)
         {
-            errorMessage = $"Error: {ex.Message}";
+            if (IsCurrentRefresh(unitId, version))
+                errorMessage = $"Error: {ex.Message}";
         }
         finally
         {
-            isLoading = false;
+            if (IsCurrentRefresh(unitId, version))
+            {
+                isLoading = false;
+                StateHasChanged();
+            }
         }
+    }
+
+    private async Task LoadDeviceTelemetryAsync(Guid unitId, long version)
+    {
+        try
+        {
+            var status = await ApiService.GetDeviceStatusAsync(unitId);
+            var lastSeen = await FormatOptionalTimeAsync(status?.LastSeenAt);
+            var expectedWake = await FormatOptionalTimeAsync(status?.ExpectedNextWakeAt);
+            if (!IsCurrentRefresh(unitId, version)) return;
+            deviceStatus = status;
+            lastSeenTime = lastSeen;
+            expectedWakeTime = expectedWake;
+            statusError = null;
+        }
+        catch (Exception)
+        {
+            if (!IsCurrentRefresh(unitId, version)) return;
+            deviceStatus = null;
+            lastSeenTime = null;
+            expectedWakeTime = null;
+            statusError = "Device status is currently unavailable. Measurement history is still available.";
+        }
+
+        if (!canViewTechnicalConfiguration)
+            return;
+
+        try
+        {
+            var configuration = await ApiService.GetDeviceConfigurationAsync(unitId);
+            var modeTime = await FormatOptionalTimeAsync(configuration?.ModeConfigurationReceivedAt);
+            var timingTime = await FormatOptionalTimeAsync(configuration?.TimingConfigurationReceivedAt);
+            if (!IsCurrentRefresh(unitId, version)) return;
+            deviceConfiguration = configuration;
+            modeConfigurationTime = modeTime;
+            timingConfigurationTime = timingTime;
+            configurationError = null;
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Forbidden)
+        {
+            if (!IsCurrentRefresh(unitId, version)) return;
+            canViewTechnicalConfiguration = false;
+            deviceConfiguration = null;
+            modeConfigurationTime = null;
+            timingConfigurationTime = null;
+            configurationError = null;
+        }
+        catch (Exception)
+        {
+            if (!IsCurrentRefresh(unitId, version)) return;
+            deviceConfiguration = null;
+            modeConfigurationTime = null;
+            timingConfigurationTime = null;
+            configurationError = "Technical configuration is currently unavailable.";
+        }
+    }
+
+    private void ClearDeviceTelemetry()
+    {
+        deviceStatus = null;
+        deviceConfiguration = null;
+        statusError = null;
+        configurationError = null;
+        lastSeenTime = null;
+        expectedWakeTime = null;
+        modeConfigurationTime = null;
+        timingConfigurationTime = null;
     }
 
     public async ValueTask DisposeAsync()
     {
+        disposed = true;
+        refreshVersion++;
         if (hubConnection is not null)
         {
             await hubConnection.DisposeAsync();
@@ -270,6 +466,9 @@ else
             utcTime.ToString("O"));
     }
 
+    private async Task<string?> FormatOptionalTimeAsync(DateTime? time) =>
+        time.HasValue ? await FormatMeasuredAtAsync(time.Value) : null;
+
     private bool isExporting;
 
     private async Task ExportMeasurementsAsync()
@@ -290,11 +489,12 @@ else
 
             // Semikolon fungerer bedst med dansk Excel
             csv.AppendLine(
-                "Level;Depth (cm);Restarts;Battery;Temperature (°C);Measured At");
+                "Level;Depth (cm);Restarts;Battery;Temperature (°C);Measured At;CSQ;Run Mode;Sleep (s)" +
+                (canViewTechnicalConfiguration ? ";Network Registration (s)" : ""));
 
             foreach (var measurement in measurements)
             {
-                csv.AppendLine(string.Join(";",
+                var row = string.Join(";",
                     measurement.FillPercentage.ToString("0.0", culture),
                     measurement.Depth.ToString(culture),
                     measurement.Restarts.ToString(culture),
@@ -302,7 +502,13 @@ else
                     measurement.Temperature.ToString("0.0", culture),
                     measurement.MeasuredAt
                         .ToLocalTime()
-                        .ToString("dd-MM-yyyy HH:mm:ss", culture)));
+                        .ToString("dd-MM-yyyy HH:mm:ss", culture),
+                    measurement.SignalQuality?.ToString(culture) ?? "",
+                    measurement.RunMode?.ToString(culture) ?? "",
+                    measurement.NextSleepSeconds?.ToString(culture) ?? "");
+                if (canViewTechnicalConfiguration)
+                    row += ";" + (measurement.NetworkRegistrationSeconds?.ToString(culture) ?? "");
+                csv.AppendLine(row);
             }
 
             var fileName =
@@ -328,6 +534,7 @@ else
 
     private async Task DeleteMeasurementsAsync()
     {
+        var unitId = Id;
         if (measurements.Count == 0)
         {
             errorMessage = "There is no measurement data to delete.";
@@ -336,18 +543,20 @@ else
 
         var exportFirst = await JS.InvokeAsync<bool>(
             "confirm",
-            "Would you like to export the measurement data before deleting it?");
+            "Would you like to export the displayed history (up to 100 measurements)? This is not a full backup of all stored measurements.");
 
+        if (disposed || Id != unitId) return;
         if (exportFirst)
         {
             await ExportMeasurementsAsync();
+            if (disposed || Id != unitId || !string.IsNullOrEmpty(errorMessage)) return;
         }
 
         var confirmDelete = await JS.InvokeAsync<bool>(
             "confirm",
-            "Are you sure you want to delete all measurement data from this unit?");
+            "Are you sure you want to delete ALL stored measurement data for this unit, including any older measurements not displayed here?");
 
-        if (!confirmDelete)
+        if (!confirmDelete || disposed || Id != unitId)
             return;
 
         isDeleting = true;
@@ -355,21 +564,18 @@ else
 
         try
         {
-            await ApiService.DeleteMeasurementsAsync(Id);
-
-            measurements.Clear();
-            latestMeasurement = null;
-            latestMeasurementTime = "";
-            measurementTimes.Clear();
+            await ApiService.DeleteMeasurementsAsync(unitId);
+            await RefreshUnitAsync(unitId);
         }
         catch (Exception ex)
         {
-            errorMessage = $"Could not delete measurement data: {ex.Message}";
+            if (!disposed && Id == unitId)
+                errorMessage = $"Could not delete measurement data: {ex.Message}";
         }
         finally
         {
             isDeleting = false;
-            StateHasChanged();
+            if (!disposed) StateHasChanged();
         }
     }
 }

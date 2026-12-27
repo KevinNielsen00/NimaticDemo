@@ -112,7 +112,19 @@ namespace Backend.Migrations
                     b.Property<DateTime>("MeasuredAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<int?>("NetworkRegistrationSeconds")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("NextSleepSeconds")
+                        .HasColumnType("integer");
+
                     b.Property<int>("Restarts")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("RunMode")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("SignalQuality")
                         .HasColumnType("integer");
 
                     b.Property<decimal>("Temperature")
@@ -195,6 +207,43 @@ namespace Backend.Migrations
                         .IsUnique();
 
                     b.ToTable("Units");
+                });
+
+            modelBuilder.Entity("Backend.Models.UnitDeviceState", b =>
+                {
+                    b.Property<Guid>("UnitId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int?>("FirmwareEpoch")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("LastPayload")
+                        .HasColumnType("text");
+
+                    b.Property<DateTime>("LastSeenAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("ModeConfiguration")
+                        .HasColumnType("jsonb");
+
+                    b.Property<DateTime?>("ModeConfigurationReceivedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int?>("NextSleepSeconds")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("RunMode")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("TimingConfiguration")
+                        .HasColumnType("jsonb");
+
+                    b.Property<DateTime?>("TimingConfigurationReceivedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("UnitId");
+
+                    b.ToTable("UnitDeviceStates");
                 });
 
             modelBuilder.Entity("Backend.Models.UserSettings", b =>
@@ -289,6 +338,17 @@ namespace Backend.Migrations
                     b.Navigation("Customer");
                 });
 
+            modelBuilder.Entity("Backend.Models.UnitDeviceState", b =>
+                {
+                    b.HasOne("Backend.Models.Unit", "Unit")
+                        .WithOne("DeviceState")
+                        .HasForeignKey("Backend.Models.UnitDeviceState", "UnitId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Unit");
+                });
+
             modelBuilder.Entity("Backend.Models.UserSettings", b =>
                 {
                     b.HasOne("Backend.Models.Account", "Account")
@@ -321,6 +381,8 @@ namespace Backend.Migrations
 
             modelBuilder.Entity("Backend.Models.Unit", b =>
                 {
+                    b.Navigation("DeviceState");
+
                     b.Navigation("Measurements");
                 });
 #pragma warning restore 612, 618
