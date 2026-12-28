@@ -1,0 +1,10 @@
+<dl class="small mb-2">
+    <dt class="fw-normal text-body-secondary">Tank Content</dt>
+    <dd class="fw-semibold text-break mb-0">@DisplayContent</dd>
+</dl>
+
+@code {
+    [Parameter, EditorRequired] public UnitDto Unit { get; set; } = new();
+
+    private string DisplayContent => string.IsNullOrWhiteSpace(Unit.TankContent) ? "Not specified" : Unit.TankContent;
+}

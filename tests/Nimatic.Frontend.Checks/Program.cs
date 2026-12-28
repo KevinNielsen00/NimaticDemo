@@ -202,6 +202,28 @@ html=await RenderCard(new UnitDto{UnitName="Previous backend"});
 Check(html.Contains("Ownership information unavailable")&&!html.Contains("In Inventory"),"missing ownership DTO is not assumed to be inventory");
 html=await RenderCard(new UnitDto{OwnershipStatus="CustomerAssigned",DealerName="<script>test</script>",CustomerName="A&B"});
 Check(!html.Contains("<script>")&&html.Contains("&lt;script&gt;")&&html.Contains("A&amp;B"),"ownership names are HTML encoded");
+html = await RenderCard(new UnitDto { UnitName="Oil tank", OwnershipStatus="CustomerAssigned", TankContent="Hydraulic Oil ISO VG 46" },
+    new MeasurementDto{FillPercentage=62, MeasuredAt=DateTime.UtcNow.AddMinutes(-5)});
+Check(html.Contains("Tank Content") && html.Contains("Hydraulic Oil ISO VG 46") && html.Contains("62% Full") && html.Contains("View Data"), "tank content displayed directly on dashboard alongside fill level");
+html = await RenderCard(new UnitDto { OwnershipStatus="CustomerAssigned", TankContent="Hydraulic Oil ISO VG 46" });
+Check(html.Contains("Tank Content") && html.Contains("Hydraulic Oil ISO VG 46") && html.Contains("No measurements yet"), "tank content remains visible before first measurement");
+foreach (var ownership in new[] { "CustomerAssigned", "InInventory", "DealerStock", "ReviewRequired" })
+{
+    html = await RenderCard(new UnitDto { OwnershipStatus=ownership });
+    Check(html.Contains("Tank Content") && html.Contains("Not specified"), $"{ownership} dashboard uses placeholder when content is absent");
+}
+Task<string> RenderContent(UnitDto unit) => renderer.Dispatcher.InvokeAsync(async () =>
+    (await renderer.RenderComponentAsync<UnitTankContentSummary>(ParameterView.FromDictionary(new Dictionary<string,object?>
+    { ["Unit"]=unit }))).ToHtmlString());
+html = await RenderContent(new UnitDto { TankContent="Shell Tellus S2 MX 46" });
+Check(html.Contains("Tank Content") && html.Contains("Shell Tellus S2 MX 46"), "shared detail/dashboard content summary renders product name");
+html = await RenderContent(new UnitDto { TankContent="  " });
+Check(html.Contains("Not specified"), "shared content summary treats whitespace as unspecified");
+html = await RenderContent(new UnitDto { TankContent="<script>test</script> & Oil" });
+Check(!html.Contains("<script>") && html.Contains("&lt;script&gt;") && html.Contains("&amp; Oil"), "tank content is safely HTML encoded");
+var longContent = new string('A',120);
+html = await RenderContent(new UnitDto { TankContent=longContent });
+Check(html.Contains(longContent) && html.Contains("text-break"), "maximum length content is displayed in full with wrapping");
 var managementHandler = new ManagementMock();
 var managementApi = new ApiService(new HttpClient(managementHandler) { BaseAddress = new Uri("http://127.0.0.1:55155/") });
 managementApi.SetToken("fixture-token");
@@ -221,9 +243,32 @@ await managementApi.SetUnitSalespersonAsync(managementHandler.UnitId, null);
 Check(JsonDocument.Parse(managementHandler.LastBody!).RootElement.GetProperty("salespersonAccountId").ValueKind == JsonValueKind.Null, "responsibility removal sends explicit JSON null");
 var destinations = await managementApi.GetSalespersonCustomerAccountsAsync();
 Check(destinations.Count == 1 && destinations[0].CustomerName == "Fixture customer" && managementHandler.LastPath == "/api/salesperson/customer-accounts", "salesperson receives only customer destination DTO");
-await managementApi.AssignUnitAsSalespersonAsync(new() { MacAddress="001122334455", AccountId=managementHandler.CustomerAccountId });
+var assignmentResult = await managementApi.AssignUnitAsSalespersonAsync(new() { MacAddress="001122334455", AccountId=managementHandler.CustomerAccountId, TankContent="Fixture oil" });
 Check(managementHandler.LastPath == "/api/salesperson/units/assign" && managementHandler.LastMethod == HttpMethod.Post &&
     JsonDocument.Parse(managementHandler.LastBody!).RootElement.GetProperty("accountId").GetGuid() == managementHandler.CustomerAccountId, "salesperson assignment uses separate role endpoint");
+Check(JsonDocument.Parse(managementHandler.LastBody!).RootElement.GetProperty("tankContent").GetString() == "Fixture oil" && assignmentResult?.TankContent == "Fixture oil", "salesperson assignment sends and receives tank content");
+foreach (var asDealer in new[] { true, false })
+{
+    await managementApi.AssignUnitAsync(new() { MacAddress="001122334455", AccountId=managementHandler.CustomerAccountId, TankContent="New oil" }, asDealer);
+    Check(managementHandler.LastPath == $"/api/{(asDealer ? "dealer" : "admin")}/units/assign" &&
+        JsonDocument.Parse(managementHandler.LastBody!).RootElement.GetProperty("tankContent").GetString() == "New oil", $"{(asDealer ? "Dealer" : "Admin")} customer assignment sends content");
+}
+await managementApi.AssignUnitAsync(new() { MacAddress="001122334455", AccountId=managementHandler.DealerAccountId });
+Check(JsonDocument.Parse(managementHandler.LastBody!).RootElement.GetProperty("tankContent").ValueKind == JsonValueKind.Null, "admin stock assignment sends no content");
+await managementApi.UpdateTankContentAsync(managementHandler.UnitId, "Changed oil");
+using (var request = JsonDocument.Parse(managementHandler.LastBody!))
+    Check(managementHandler.LastPath == $"/api/units/{managementHandler.UnitId}/tank-content" && managementHandler.LastMethod == HttpMethod.Patch &&
+        request.RootElement.GetProperty("tankContent").GetString() == "Changed oil" && request.RootElement.EnumerateObject().Count() == 1, "tank content edit uses dedicated endpoint without changing other metadata");
+Check(TankContentUi.IsValid("  Hydraulic Oil ISO VG 46  ") && TankContentUi.IsValid(new string('A',120)) &&
+    !TankContentUi.IsValid(null) && !TankContentUi.IsValid("  ") && !TankContentUi.IsValid(new string('A',121)) && !TankContentUi.IsValid("Oil\nType"), "tank content frontend validation matches backend boundaries");
+Check(TankContentUi.RequiresContent(AccountRole.Customer) && !TankContentUi.RequiresContent(AccountRole.Dealer), "only customer assignments require tank content");
+var assignedTank = new UnitDto { OwnershipStatus="CustomerAssigned", TankContent="Fixture oil" };
+Check(TankContentUi.CanSave(assignedTank,AccountRole.Admin,"Different oil") && TankContentUi.CanSave(assignedTank,AccountRole.Dealer,"Different oil") && TankContentUi.CanSave(assignedTank,AccountRole.Salesperson,"Different oil") &&
+    !TankContentUi.CanSave(assignedTank,AccountRole.Customer,"Different oil"), "only permitted roles can save content on customer units");
+Check(!TankContentUi.CanSave(assignedTank,AccountRole.Dealer,"  Fixture oil  ") && !TankContentUi.CanSave(assignedTank,AccountRole.Dealer," ") &&
+    TankContentUi.CanSave(new UnitDto{OwnershipStatus="CustomerAssigned"},AccountRole.Dealer,"Legacy oil"), "unchanged/invalid edits disabled and legacy assigned units editable");
+Check(!TankContentUi.CanEdit(new UnitDto{OwnershipStatus="InInventory"},AccountRole.Admin) && !TankContentUi.CanEdit(new UnitDto{OwnershipStatus="DealerStock"},AccountRole.Dealer) &&
+    !TankContentUi.CanEdit(new UnitDto{OwnershipStatus="ReviewRequired"},AccountRole.Admin), "stock and unresolved units have no content editor");
 await managementApi.UpdateUnitDetailsAsync(managementHandler.UnitId, new() { UnitName="Renamed", Location="" });
 Check(managementHandler.LastPath == $"/api/units/{managementHandler.UnitId}/details" && managementHandler.LastMethod == HttpMethod.Patch &&
     JsonDocument.Parse(managementHandler.LastBody!).RootElement.GetProperty("location").GetString() == "", "metadata update supports explicit clearing");
@@ -238,13 +283,20 @@ Task<string> RenderManagement(AccountRole role, Guid? selected) => managementRen
 html = await RenderManagement(AccountRole.Dealer, managementHandler.UnitId);
 Check(html.Contains("Create salesperson") && html.Contains("Your salespersons") && html.Contains("Fixture seller") && html.Contains("Save responsibility"), "dealer panel renders seller creation, roster and responsibility editor");
 Check(html.Contains("Fixture tank") && html.Contains("Assign customer") && html.Contains("Save details") && html.Contains("Fixture customer"), "dealer can manage selected unit and customer in rendered panel");
+Check(html.Contains("Tank content (required)") && html.Contains("id=\"manage-assignment-content\"") && html.Contains("maxlength=\"120\"") && html.Contains("Save tank content") && html.Contains("value=\"Fixture oil\""), "dealer renders separate assignment and saved-content editors with correct field length");
 managementHandler.Requests.Clear();
 html = await RenderManagement(AccountRole.Salesperson, managementHandler.UnitId);
 Check(html.Contains("My assigned units") && html.Contains("Fixture tank") && html.Contains("Assign customer") && html.Contains("Save details"), "salesperson panel renders own unit editing and customer assignment");
+Check(html.Contains("Tank content (required)") && html.Contains("Save tank content") && html.Contains("value=\"Fixture oil\""), "salesperson renders same tank content assignment and edit fields");
 Check(!html.Contains("Create salesperson") && !html.Contains("Save responsibility") && !html.Contains("Filter by salesperson") &&
     managementHandler.Requests.All(path => !path.StartsWith("/api/dealer/")), "salesperson UI has no dealer management controls or requests");
 html = await RenderManagement(AccountRole.Salesperson, Guid.NewGuid());
 Check(!html.Contains("Save details") && !html.Contains("Assign customer"), "foreign deep-link unit cannot select a management editor");
+Check(!html.Contains("Save tank content") && !html.Contains("manage-assignment-content"), "foreign deep-link cannot render content forms");
+managementHandler.StockUnit = true;
+html = await RenderManagement(AccountRole.Dealer, managementHandler.UnitId);
+Check(html.Contains("Tank content (required)") && !html.Contains("Save tank content") && !html.Contains("value=\"Fixture oil\""), "dealer stock shows only fresh assignment content field");
+managementHandler.StockUnit = false;
 managementHandler.Requests.Clear();
 html = await RenderManagement(AccountRole.Customer, managementHandler.UnitId);
 Check(html.Contains("Not authorized") && managementHandler.Requests.Count == 0, "customer cannot render management form or request admin data");
@@ -451,14 +503,14 @@ class ManagementMock : HttpMessageHandler
 {
     public Guid UnitId=Guid.NewGuid(), SellerId=Guid.NewGuid(), DealerId=Guid.NewGuid(), CustomerId=Guid.NewGuid(), CustomerAccountId=Guid.NewGuid(), AdminId=Guid.NewGuid();
     public Guid InactiveSellerId=Guid.NewGuid(), InactiveCustomerId=Guid.NewGuid(), DealerAccountId=Guid.NewGuid();
-    public bool IncludeInactive, CurrentSellerInactive;
+    public bool IncludeInactive, CurrentSellerInactive, StockUnit;
     public string? LastPath, LastBody;
     public HttpMethod? LastMethod;
     public List<string> Requests = [];
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
     {
         LastPath=req.RequestUri!.AbsolutePath; LastMethod=req.Method; LastBody=req.Content is null?null:await req.Content.ReadAsStringAsync(ct); Requests.Add(LastPath);
-        var unit = new UnitDto { Id=UnitId, MacAddress="001122334455", UnitName="Fixture tank", DealerId=DealerId, DealerName="Fixture dealer", CustomerId=CustomerId, CustomerName="Fixture customer", SalespersonAccountId=CurrentSellerInactive?InactiveSellerId:SellerId, SalespersonName=CurrentSellerInactive?"Inactive seller":"Fixture seller", OwnershipStatus="CustomerAssigned" };
+        var unit = new UnitDto { Id=UnitId, MacAddress="001122334455", UnitName="Fixture tank", DealerId=DealerId, DealerName="Fixture dealer", CustomerId=StockUnit?null:CustomerId, CustomerName=StockUnit?null:"Fixture customer", TankContent=StockUnit?null:"Fixture oil", SalespersonAccountId=CurrentSellerInactive?InactiveSellerId:SellerId, SalespersonName=CurrentSellerInactive?"Inactive seller":"Fixture seller", OwnershipStatus=StockUnit?"DealerStock":"CustomerAssigned" };
         var sellerRoster=new List<SalespersonDto>{new(){Id=SellerId,Name="Fixture seller",Email="seller@example.invalid",AssignedUnitCount=1,PasswordResetRequired=true,IsActive=true,Version=1}};
         var dealerAccounts=new List<AccountDto>{new(){Id=CustomerAccountId,Role=AccountRole.Customer,CustomerId=CustomerId,Name="Customer account",Version=1,CanManage=true,CanDeactivate=true},new(){Id=SellerId,Role=AccountRole.Salesperson,Name="Fixture seller",DealerName="Fixture dealer",Version=1,CanManage=true,CanDeactivate=true}};
         if(IncludeInactive)
@@ -483,7 +535,7 @@ class ManagementMock : HttpMessageHandler
             };
         else if (LastPath == "/api/dealer/salespersons") { status=HttpStatusCode.Created; body=new AccountCreatedResponse{Id=SellerId,Role="Salesperson",PasswordResetRequired=true}; }
         else if (LastPath == "/api/dealer/accounts") body=new AccountCreatedResponse{Id=CustomerAccountId,Role="Customer"};
-        else if (LastPath == "/api/salesperson/units/assign") body=unit;
+        else if (LastPath is "/api/salesperson/units/assign" or "/api/dealer/units/assign" or "/api/admin/units/assign") body=unit;
         else status=HttpStatusCode.NoContent;
         return new HttpResponseMessage(status) { Content=body is null?null:new StringContent(JsonSerializer.Serialize(body,new JsonSerializerOptions(JsonSerializerDefaults.Web)),Encoding.UTF8,"application/json") };
     }

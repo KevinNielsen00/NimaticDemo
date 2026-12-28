@@ -12,7 +12,7 @@ public static class UnitOwnershipProjection
     {
         var rows = await scopedUnits.AsNoTracking().Select(u => new
         {
-            u.Id, u.MacAddress, u.UnitName, u.Location, u.CreatedAt,
+            u.Id, u.MacAddress, u.UnitName, u.Location, u.TankContent, u.CreatedAt,
             u.AccountId, u.DealerId, u.CustomerId, u.SalespersonAccountId,
             DealerName = u.Dealer == null ? null : u.Dealer.Name,
             CustomerName = u.Customer == null ? null : u.Customer.Name,
@@ -62,6 +62,7 @@ public static class UnitOwnershipProjection
             {
                 Id = row.Id, MacAddress = row.MacAddress, UnitName = row.UnitName,
                 Location = row.Location, CreatedAt = row.CreatedAt,
+                TankContent = viewerRole == AccountRole.Admin || status == "CustomerAssigned" ? row.TankContent : null,
                 AccountId = viewerRole == AccountRole.Admin || inventory || (validDealer && consistentAccount) ? row.AccountId : null,
                 DealerId = validDealer ? row.DealerId : null,
                 CustomerId = viewerRole == AccountRole.Admin || directCustomer ? row.CustomerId : null,

@@ -130,15 +130,29 @@ else
                                 <label class="form-label" for="manage-location">Location</label>
                                 <input id="manage-location" class="form-control mb-2" @bind="editLocation" />
                                 <button class="btn btn-primary" @onclick="SaveDetailsAsync">Save details</button>
+                                @if (TankContentUi.CanEdit(unit, Role))
+                                {
+                                    <hr />
+                                    <label class="form-label" for="manage-tank-content">Tank content</label>
+                                    <input id="manage-tank-content" class="form-control" maxlength="@TankContentUi.MaxLength"
+                                           placeholder="e.g. Hydraulic Oil ISO VG 46" @bind="editTankContent" @bind:event="oninput" />
+                                    <p class="form-text">Update the current customer's tank content (max. 120 characters).</p>
+                                    <button class="btn btn-outline-primary" disabled="@(!TankContentUi.CanSave(unit, Role, editTankContent))" @onclick="SaveTankContentAsync">Save tank content</button>
+                                }
                             </div>
                             <div class="col-lg-4">
                                 <label class="form-label" for="manage-customer">Assign to customer</label>
-                                <select id="manage-customer" class="form-select mb-2" @bind="customerTarget">
+                                <select id="manage-customer" class="form-select mb-2" @bind="customerTarget" @bind:after="CustomerTargetChanged">
                                     <option value="">-- choose customer account --</option>
                                     @foreach (var customer in destinations) { <option value="@customer.Id">@customer.CustomerName — @customer.Name</option> }
                                 </select>
+                                <label class="form-label" for="manage-assignment-content">Tank content (required)</label>
+                                <input id="manage-assignment-content" class="form-control" maxlength="@TankContentUi.MaxLength"
+                                       placeholder="e.g. Hydraulic Oil ISO VG 46" @bind="assignmentContent" @bind:event="oninput"
+                                       disabled="@(!HasCustomerTarget(unit))" required />
+                                <p class="form-text">Specify the content for the selected customer (max. 120 characters).</p>
                                 <p class="form-text">Changing the customer removes the previous customer's access. The salesperson remains responsible.</p>
-                                <button class="btn btn-primary" disabled="@(!customerTarget.HasValue || customerTarget == unit.AccountId)" @onclick="AssignCustomerAsync">Assign customer</button>
+                                <button class="btn btn-primary" disabled="@(!CanAssignCustomer(unit))" @onclick="AssignCustomerAsync">Assign customer</button>
                             </div>
                             @if (IsDealer)
                             {
@@ -182,7 +196,7 @@ else
     private int? lastVersion;
     private string sellerFilter = "";
     private Guid? selectedId, customerTarget, sellerTarget;
-    private string editName = "", editLocation = "";
+    private string editName = "", editLocation = "", editTankContent = "", assignmentContent = "";
     private UnitDto? Selected => units.FirstOrDefault(u => u.Id == selectedId);
     private IEnumerable<UnitDto> VisibleUnits => units.Where(u => !IsDealer || string.IsNullOrEmpty(sellerFilter) ||
         (sellerFilter == "unassigned" ? u.SalespersonAccountId == null : Guid.TryParse(sellerFilter, out var id) && u.SalespersonAccountId == id));
@@ -259,7 +273,9 @@ else
     {
         var unit = Selected;
         editName = unit?.UnitName ?? ""; editLocation = unit?.Location ?? "";
+        editTankContent = unit?.TankContent ?? "";
         customerTarget = null;
+        assignmentContent = "";
         sellerTarget = unit?.SalespersonAccountId;
     }
 
@@ -300,10 +316,18 @@ else
     private Task SaveDetailsAsync() => Selected is not { } unit ? Task.CompletedTask : RunMutation(
         () => Api.UpdateUnitDetailsAsync(unit.Id, new() { UnitName=editName, Location=editLocation }), "Unit details saved.");
 
+    private void CustomerTargetChanged() => assignmentContent = "";
+    private bool HasCustomerTarget(UnitDto unit) => customerTarget is Guid customer &&
+        unit.AccountId != customer && destinations.Any(c => c.Id == customer);
+    private bool CanAssignCustomer(UnitDto unit) => HasCustomerTarget(unit) && TankContentUi.IsValid(assignmentContent);
+
+    private Task SaveTankContentAsync() => Selected is not { } unit || !TankContentUi.CanSave(unit, Role, editTankContent) ? Task.CompletedTask : RunMutation(
+        () => Api.UpdateTankContentAsync(unit.Id, editTankContent.Trim()), "Tank content saved.");
+
     private Task AssignCustomerAsync() => Selected is not { } unit || customerTarget is not Guid customer ||
-        !destinations.Any(c => c.Id == customer) || unit.AccountId == customer ? Task.CompletedTask : RunMutation(async () =>
+        !CanAssignCustomer(unit) ? Task.CompletedTask : RunMutation(async () =>
         {
-            var dto = new AssignUnitDto { MacAddress=unit.MacAddress, AccountId=customer };
+            var dto = new AssignUnitDto { MacAddress=unit.MacAddress, AccountId=customer, TankContent=assignmentContent.Trim() };
             if (IsDealer) await Api.AssignUnitAsync(dto, asDealer:true); else await Api.AssignUnitAsSalespersonAsync(dto);
         }, "Customer assignment saved.");
 

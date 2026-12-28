@@ -23,6 +23,7 @@ public class Unit
     public string MacAddress { get; set; } = string.Empty;
     public string? UnitName { get; set; }
     public string? Location { get; set; }
+    public string? TankContent { get; set; }
 
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 

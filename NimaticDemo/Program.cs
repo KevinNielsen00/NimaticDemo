@@ -77,7 +77,7 @@ try
     using var scope = app.Services.CreateScope();
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
     db.Database.Migrate();
-    await SeedData.InitializeAsync(db);
+    await SeedData.InitializeAsync(db, builder.Configuration);
 }
 catch (Exception ex)
 {

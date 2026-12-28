@@ -1,93 +1,40 @@
-﻿using Backend.Models;
+using Backend.Models;
+using Backend.Services;
 using Microsoft.EntityFrameworkCore;
 
 namespace Backend.Data;
 
 public static class SeedData
 {
-    public static async Task InitializeAsync(AppDbContext db)
+    public static async Task InitializeAsync(AppDbContext db, IConfiguration configuration)
     {
-        await db.Database.MigrateAsync();
-
-        var dealer = await db.Dealers.FirstOrDefaultAsync(d => d.Name == "Default Dealer");
-
-        if (dealer == null)
+        // Never recreate demo users or modify passwords on an existing database.
+        // Serialize the one-time bootstrap with other account-creation paths.
+        await using var transaction = await AccountCreationGuard.BeginAsync(db);
+        if (await db.Accounts.AnyAsync())
         {
-            dealer = new Dealer
-            {
-                Name = "Default Dealer"
-            };
-
-            db.Dealers.Add(dealer);
-            await db.SaveChangesAsync();
+            await transaction.CommitAsync();
+            return;
         }
 
-        var customer = await db.Customers.FirstOrDefaultAsync(c => c.Name == "Default Customer");
+        var email = configuration["BootstrapAdmin:Email"];
+        var password = configuration["BootstrapAdmin:Password"];
+        const string name = "Administrator";
+        if (!AccountManagementService.ValidIdentity(name, email) ||
+            !AccountManagementService.ValidTemporaryPassword(password) || password!.Length < 16 ||
+            !Guid.TryParse(configuration["AdminAccountId"], out var adminId) || adminId == Guid.Empty)
+            throw new InvalidOperationException("Empty account database: configure BootstrapAdmin:Email, a unique temporary BootstrapAdmin:Password of at least 16 characters (up to 72 UTF-8 bytes), and a non-empty AdminAccountId before first startup.");
 
-        if (customer == null)
+        db.Accounts.Add(new Account
         {
-            customer = new Customer
-            {
-                Name = "Default Customer",
-                DealerId = dealer.Id
-            };
-
-            db.Customers.Add(customer);
-            await db.SaveChangesAsync();
-        }
-
-        var adminEmail = "admin@nimatic.com";
-
-        var admin = await db.Accounts.FirstOrDefaultAsync(a => a.Email == adminEmail);
-
-        if (admin == null)
-        {
-            admin = new Account
-            {
-                Email = adminEmail,
-                PasswordHash = BCrypt.Net.BCrypt.HashPassword("Admin123!"),
-                Role = AccountRole.Admin
-            };
-
-            db.Accounts.Add(admin);
-        }
-
-        var dealerEmail = "dealer@nimatic.com";
-
-        var dealerAccount = await db.Accounts.FirstOrDefaultAsync(a => a.Email == dealerEmail);
-
-        if (dealerAccount == null)
-        {
-            dealerAccount = new Account
-            {
-                Name = "Dealer User",
-                Email = dealerEmail,
-                PasswordHash = BCrypt.Net.BCrypt.HashPassword("Dealer123!"),
-                Role = AccountRole.Dealer,
-                DealerId = dealer.Id
-            };
-
-            db.Accounts.Add(dealerAccount);
-        }
-
-        var customerEmail = "customer@nimatic.com";
-
-        var customerAccount = await db.Accounts.FirstOrDefaultAsync(a => a.Email == customerEmail);
-
-        if (customerAccount == null)
-        {
-            customerAccount = new Account
-            {
-                Name = "Customer User",
-                Email = customerEmail,
-                PasswordHash = BCrypt.Net.BCrypt.HashPassword("Customer123!"),
-                Role = AccountRole.Customer,
-                CustomerId = customer.Id
-            };
-
-            db.Accounts.Add(customerAccount);
-        }
-
+            Id = adminId,
+            Name = name,
+            Email = email!.Trim().ToLowerInvariant(),
+            PasswordHash = BCrypt.Net.BCrypt.HashPassword(password),
+            Role = AccountRole.Admin,
+            PasswordResetRequired = true
+        });
         await db.SaveChangesAsync();
+        await transaction.CommitAsync();
     }
 }

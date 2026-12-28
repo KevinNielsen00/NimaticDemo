@@ -397,6 +397,37 @@ public class UnitsController : ControllerBase
         return updated == 1 ? NoContent() : NotFound("Unit not found.");
     }
 
+    [Authorize(Roles = "Admin,Dealer,Salesperson")]
+    [HttpPatch("{unitId:guid}/tank-content")]
+    public async Task<IActionResult> UpdateTankContent(Guid unitId, [FromBody] UpdateTankContentDto dto)
+    {
+        var actor = await GetCurrentAccountAsync();
+        if (actor is null) return Unauthorized();
+        if (actor.Role is not (AccountRole.Admin or AccountRole.Dealer or AccountRole.Salesperson))
+            return Forbid();
+
+        var scope = UnitAccess.Scope(_db, actor).Where(u => u.Id == unitId);
+        var unit = await scope.AsNoTracking().SingleOrDefaultAsync();
+        if (unit is null) return NotFound("Unit not found.");
+
+        // Verify the same ownership snapshot when reading and writing. A stock
+        // unit or unresolved legacy assignment must first be assigned correctly.
+        var unchanged = scope.Where(u => u.DealerId == unit.DealerId && u.CustomerId == unit.CustomerId &&
+            u.AccountId == unit.AccountId && u.SalespersonAccountId == unit.SalespersonAccountId &&
+            u.TankContent == unit.TankContent);
+        var details = (await UnitOwnershipProjection.ReadAsync(unchanged, actor.Role)).SingleOrDefault();
+        if (details is null) return Conflict("Unit assignment changed. Refresh and retry.");
+        if (details.OwnershipStatus != "CustomerAssigned")
+            return Conflict("Tank content can only be set for a unit assigned to a customer.");
+        if (!TankContentRules.TryNormalize(dto.TankContent, out var content))
+            return BadRequest(TankContentRules.ValidationMessage);
+
+        var updated = await unchanged.Where(u => _db.Accounts.Any(a => a.Id == actor.Id &&
+                a.IsActive && !a.PasswordResetRequired && a.TokenVersion == actor.TokenVersion))
+            .ExecuteUpdateAsync(setters => setters.SetProperty(u => u.TankContent, content));
+        return updated == 1 ? NoContent() : Conflict("Unit assignment or tank content changed. Refresh and retry.");
+    }
+
     private Task<Account?> GetCurrentAccountAsync() => UnitAccess.CurrentAccountAsync(_db, User);
 
     private IQueryable<Unit>? GetAccessibleUnitsQuery(Account? account) =>

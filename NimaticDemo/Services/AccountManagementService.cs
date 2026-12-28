@@ -28,7 +28,8 @@ public static class AccountManagementService
     }
 
     public static bool ValidTemporaryPassword(string? password) => !string.IsNullOrWhiteSpace(password) &&
-        password.Length >= 8 && Encoding.UTF8.GetByteCount(password) <= 72 && !password.Contains('\0');
+        password.Length >= 8 && Encoding.UTF8.GetByteCount(password) <= 72 && !password.Contains('\0') &&
+        !PasswordPolicy.IsRetiredDefault(password);
 
     public static bool ValidIdentity(string? name, string? email) => !string.IsNullOrWhiteSpace(name) &&
         name.Trim().Length <= 150 && !name.Contains('\0') && !string.IsNullOrWhiteSpace(email) &&

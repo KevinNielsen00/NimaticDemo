@@ -215,6 +215,10 @@ namespace Backend.Migrations
                     b.Property<Guid?>("SalespersonAccountId")
                         .HasColumnType("uuid");
 
+                    b.Property<string>("TankContent")
+                        .HasMaxLength(120)
+                        .HasColumnType("character varying(120)");
+
                     b.Property<string>("UnitName")
                         .HasColumnType("text");
 

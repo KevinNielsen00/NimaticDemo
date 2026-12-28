@@ -19,6 +19,7 @@ const string previousMigration = "20261018210819_AddUnitCustomerId";
 const string newMigration = "20261227222940_AddMqttDeviceTelemetry";
 const string accountMigration = "20261228010910_AddAccountLifecycle";
 const string paginationMigration = "20261228015710_AddMeasurementHistoryPagination";
+const string tankContentMigration = "20261228024156_AddUnitTankContent";
 const string mac = "82C93FE80300";
 const string newMac = "AABBCCDDEEFF";
 const string legacy = """{"L":27,"C":6,"P":3.3,"T":19.2,"D":"82C93FE80300"}""";
@@ -54,6 +55,20 @@ await using (var baseline = new AppDbContext(options))
     await baseline.Database.ExecuteSqlInterpolatedAsync($"""INSERT INTO "Units" ("Id","MacAddress","CreatedAt","AccountId") VALUES ({oldId},{mac},{receivedAt},NULL)""");
     await baseline.Database.ExecuteSqlInterpolatedAsync($"""INSERT INTO "Measurements" ("Id","UnitId","Battery","Depth","MeasuredAt","Restarts","Temperature") VALUES ({oldMeasurementId},{oldId},{3.6m},{44},{receivedAt},{1},{21.5m})""");
     await baseline.Database.MigrateAsync();
+    Check("Tank content migration applied", (await baseline.Database.GetAppliedMigrationsAsync()).Contains(tankContentMigration));
+    Check("Tank content column is nullable and limited to 120 characters",
+        await baseline.Database.SqlQueryRaw<int>("""SELECT count(*)::int AS "Value" FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'Units' AND column_name = 'TankContent' AND is_nullable = 'YES' AND character_maximum_length = 120""").SingleAsync() == 1);
+    Check("Legacy unit receives no invented tank content", await baseline.Units.AnyAsync(u => u.Id == oldId && u.TankContent == null));
+    var content = new string('A', 120);
+    await baseline.Units.Where(u => u.Id == oldId).ExecuteUpdateAsync(s => s.SetProperty(u => u.TankContent, content));
+    Check("Tank content persists at the maximum length", await baseline.Units.AnyAsync(u => u.Id == oldId && u.TankContent == content));
+    await baseline.GetService<IMigrator>().MigrateAsync(paginationMigration);
+    Check("Tank content rollback removes only the added column and preserves existing rows",
+        await baseline.Database.SqlQueryRaw<int>("""SELECT count(*)::int AS "Value" FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'Units' AND column_name = 'TankContent'""").SingleAsync() == 0 &&
+        await baseline.Database.SqlQueryRaw<Guid>("SELECT \"Id\" AS \"Value\" FROM \"Units\"").SingleAsync() == oldId &&
+        await baseline.Measurements.AnyAsync(m => m.Id == oldMeasurementId));
+    await baseline.Database.MigrateAsync();
+    Check("Tank content can be migrated again without modifying legacy rows", await baseline.Units.AnyAsync(u => u.Id == oldId && u.TankContent == null));
     Check("Telemetry migration applied", (await baseline.Database.GetAppliedMigrationsAsync()).Contains(newMigration));
     Check("History pagination migration applied", (await baseline.Database.GetAppliedMigrationsAsync()).Contains(paginationMigration));
     var index = await baseline.Database.SqlQueryRaw<string>("""SELECT indexdef AS "Value" FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'IX_Measurements_UnitId_MeasuredAt_Id'""").SingleAsync();
@@ -69,8 +84,48 @@ await using (var verification = new AppDbContext(options))
     Check("Existing measurement preserved after migration",m.UnitId==oldId && m.Depth==44 && m.Battery==3.6m && m.Temperature==21.5m && m.Restarts==1);
     Check("Existing optional fields remain null",m.SignalQuality==null && m.NetworkRegistrationSeconds==null && m.RunMode==null && m.NextSleepSeconds==null);
     Check("Existing unit preserved and no fabricated state",await verification.Units.AnyAsync(x=>x.Id==oldId) && !await verification.UnitDeviceStates.AnyAsync());
-    verification.Accounts.Add(new Account{Id=adminId,Name="Integration test",Email="test@invalid.example",PasswordHash="not-a-login-password",Role=AccountRole.Admin});
+    var missingBootstrapRejected = false;
+    try { await SeedData.InitializeAsync(verification, new ConfigurationBuilder().Build()); }
+    catch (InvalidOperationException) { missingBootstrapRejected = true; }
+    Check("Empty database fails closed without explicit bootstrap credentials", missingBootstrapRejected && !await verification.Accounts.AnyAsync());
+    var bootstrapPassword = "Test!" + Guid.NewGuid().ToString("N");
+    var bootstrap = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+    {
+        ["BootstrapAdmin:Email"] = "  Bootstrap@invalid.example  ",
+        ["BootstrapAdmin:Password"] = "Admin123!",
+        ["AdminAccountId"] = adminId.ToString()
+    }).Build();
+    var weakRejected = false;
+    try { await SeedData.InitializeAsync(verification, bootstrap); }
+    catch (InvalidOperationException) { weakRejected = true; }
+    Check("Bootstrap rejects legacy default password", weakRejected && !await verification.Accounts.AnyAsync());
+    bootstrap["BootstrapAdmin:Password"] = bootstrapPassword;
+    bootstrap["AdminAccountId"] = Guid.Empty.ToString();
+    var invalidIdRejected = false;
+    try { await SeedData.InitializeAsync(verification, bootstrap); }
+    catch (InvalidOperationException) { invalidIdRejected = true; }
+    Check("Bootstrap rejects empty inventory admin identifier", invalidIdRejected && !await verification.Accounts.AnyAsync());
+    bootstrap["AdminAccountId"] = adminId.ToString();
+    await SeedData.InitializeAsync(verification, bootstrap);
+    var seeded = await verification.Accounts.SingleAsync();
+    Check("Bootstrap creates only the configured admin with required password change and hashed secret",
+        seeded.Id == adminId && seeded.Role == AccountRole.Admin && seeded.Email == "bootstrap@invalid.example" &&
+        seeded.PasswordResetRequired && seeded.IsActive && seeded.PasswordHash != bootstrapPassword && BCrypt.Net.BCrypt.Verify(bootstrapPassword, seeded.PasswordHash));
+    Check("Bootstrap does not invent dealer/customer organizations", !await verification.Dealers.AnyAsync() && !await verification.Customers.AnyAsync());
+    // Simulate the bootstrap admin's completed password change for the remaining fixture.
+    seeded.PasswordResetRequired = false;
+    seeded.PasswordHash = BCrypt.Net.BCrypt.HashPassword("Changed!" + Guid.NewGuid().ToString("N"));
     await verification.SaveChangesAsync();
+    var preservedHash = seeded.PasswordHash;
+    verification.ChangeTracker.Clear();
+    bootstrap["BootstrapAdmin:Email"] = "another@invalid.example";
+    bootstrap["BootstrapAdmin:Password"] = "Changed!" + Guid.NewGuid().ToString("N");
+    bootstrap["AdminAccountId"] = Guid.NewGuid().ToString();
+    await SeedData.InitializeAsync(verification, bootstrap);
+    await SeedData.InitializeAsync(verification, new ConfigurationBuilder().Build());
+    var existing = await verification.Accounts.SingleAsync();
+    Check("Existing database ignores bootstrap configuration and preserves accounts/passwords", existing.Id == adminId && existing.PasswordHash == preservedHash && !existing.PasswordResetRequired);
+    Check("Repeated bootstrap preserves the existing unit and measurement", await verification.Units.AnyAsync(u => u.Id == oldId) && await verification.Measurements.AnyAsync(m => m.Id == oldMeasurementId));
 }
 var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>{["AdminAccountId"]=adminId.ToString()}).Build();
 var services = new ServiceCollection();

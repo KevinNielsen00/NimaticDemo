@@ -6,6 +6,7 @@ public class UnitDto
     public string MacAddress { get; set; } = "";
     public string? UnitName { get; set; }
     public string? Location { get; set; }
+    public string? TankContent { get; set; }
     public Guid? AccountId { get; set; }
     public Guid? DealerId { get; set; }
     public Guid? CustomerId { get; set; }

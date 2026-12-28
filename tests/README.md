@@ -80,6 +80,12 @@ oversized requests, chunked forwarding and rejected upstream responses.
 The final browser interaction is a separate manual acceptance test. These
 checks do not prove the entire system is production-ready.
 
+Tank content checks cover nullable migration and rollback, assignment and
+edit validation, scoped role access, customer transfers, inventory reset,
+MQTT preservation, frontend request payloads and shared dashboard/detail
+rendering. See `docs/tank-content.md` for the acceptance checklist and
+deployment compatibility note.
+
 ## Optional 100,000-row performance benchmark
 
 With the same isolated test PostgreSQL and MQTT containers running (and

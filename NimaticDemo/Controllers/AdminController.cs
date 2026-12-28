@@ -224,7 +224,8 @@ public class AdminController : ControllerBase
                 .SetProperty(u => u.AccountId, (Guid?)null)
                 .SetProperty(u => u.CustomerId, (Guid?)null)
                 .SetProperty(u => u.DealerId, (Guid?)null)
-                .SetProperty(u => u.SalespersonAccountId, (Guid?)null));
+                  .SetProperty(u => u.SalespersonAccountId, (Guid?)null)
+                  .SetProperty(u => u.TankContent, (string?)null));
 
         if (updated != 1)
             return NotFound("Unit is not assigned to this account.");

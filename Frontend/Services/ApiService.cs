@@ -187,6 +187,12 @@ public class ApiService
         response.EnsureSuccessStatusCode();
     }
 
+    public async Task UpdateTankContentAsync(Guid unitId, string tankContent)
+    {
+        using var response = await _httpClient.PatchAsJsonAsync(BackendBase + $"api/units/{unitId}/tank-content", new { TankContent = tankContent });
+        response.EnsureSuccessStatusCode();
+    }
+
     public async Task<List<UnitDto>> GetUnitsForAccountAsync(Guid accountId)
     {
         return await _httpClient.GetFromJsonAsync<List<UnitDto>>(

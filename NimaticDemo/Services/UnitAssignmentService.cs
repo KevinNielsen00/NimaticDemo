@@ -71,6 +71,16 @@ public static class UnitAssignmentService
             unit.DealerId == dealerId && unit.SalespersonAccountId == sellerId)
             return new(409, "Unit is already assigned to this account.");
 
+        // A customer assignment always requires an explicit description; stock
+        // allocations/returns clear the previous customer's description.
+        string? tankContent = null;
+        if (customerId.HasValue)
+        {
+            if (!TankContentRules.TryNormalize(dto.TankContent, out var normalized))
+                return new(400, TankContentRules.ValidationMessage);
+            tankContent = normalized;
+        }
+
         var name = string.IsNullOrWhiteSpace(dto.UnitName) ? unit.UnitName : dto.UnitName.Trim();
         var location = string.IsNullOrWhiteSpace(dto.Location) ? unit.Location : dto.Location.Trim();
 
@@ -79,7 +89,7 @@ public static class UnitAssignmentService
         var updated = await UnitAccess.Scope(db, actor)
             .Where(u => u.Id == unit.Id && u.DealerId == unit.DealerId &&
                 u.CustomerId == unit.CustomerId && u.AccountId == unit.AccountId &&
-                u.SalespersonAccountId == unit.SalespersonAccountId &&
+                u.SalespersonAccountId == unit.SalespersonAccountId && u.TankContent == unit.TankContent &&
                 db.Accounts.Any(a => a.Id == target.Id && a.IsActive && a.TokenVersion == target.TokenVersion))
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(u => u.DealerId, (Guid?)dealerId)
@@ -87,7 +97,8 @@ public static class UnitAssignmentService
                 .SetProperty(u => u.AccountId, (Guid?)target.Id)
                 .SetProperty(u => u.SalespersonAccountId, sellerId)
                 .SetProperty(u => u.UnitName, name)
-                .SetProperty(u => u.Location, location));
+                .SetProperty(u => u.Location, location)
+                .SetProperty(u => u.TankContent, tankContent));
 
         if (updated != 1)
             return new(409, "Unit assignment changed. Refresh and retry.");

@@ -3,6 +3,9 @@
 
 name: .NET CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [ "main" ]
@@ -12,14 +15,17 @@ on:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 8.0.x
+          dotnet-version: 10.0.x
 
       - name: Restore dependencies
         run: dotnet restore NimaticDemo.slnx
@@ -27,5 +33,24 @@ jobs:
       - name: Build
         run: dotnet build NimaticDemo.slnx --configuration Release --no-restore
 
-      - name: Test
-        run: dotnet test NimaticDemo.slnx --configuration Release --no-build --verbosity normal
+      - name: Configure isolated test credentials
+        run: echo "NIMATIC_TEST_DB_PASSWORD=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
+
+      - name: Start isolated PostgreSQL and MQTT
+        run: docker compose -f tests/compose.yaml up -d --wait
+
+      - name: Run executable regression checks
+        shell: pwsh
+        run: ./tests/Run-Checks.ps1 -Integration -NoRestore
+
+      - name: Run JavaScript time-zone checks
+        run: node tests/Nimatic.Frontend.Checks/measurement-time-checks.cjs
+
+      - name: Build deployment images
+        run: |
+          docker build --tag nimatic-ci-backend ./NimaticDemo
+          docker build --tag nimatic-ci-frontend ./Frontend
+
+      - name: Stop isolated test services
+        if: always()
+        run: docker compose -f tests/compose.yaml down -v

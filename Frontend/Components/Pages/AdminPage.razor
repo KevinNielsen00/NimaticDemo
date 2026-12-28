@@ -117,7 +117,7 @@ else
                     <div class="row g-3 align-items-end">
                         <div class="col-md-5">
                             <label class="form-label" for="admin-target">Allocate to account</label>
-                            <select id="admin-target" class="form-select" @bind="targetId">
+                            <select id="admin-target" class="form-select" @bind="targetId" @bind:after="AssignmentTargetChanged">
                                 <option value="">-- choose account --</option>
                                 @foreach (var target in Targets)
                                 {
@@ -128,11 +128,29 @@ else
                         <div class="col-md-3"><label class="form-label" for="admin-unit-name">Unit name</label><input id="admin-unit-name" class="form-control" @bind="unitName" /></div>
                         <div class="col-md-4"><label class="form-label" for="admin-location">Location</label><input id="admin-location" class="form-control" @bind="unitLocation" /></div>
                     </div>
+                    @if (SelectedTarget is { Role: AccountRole.Customer })
+                    {
+                        <div class="mt-3">
+                            <label class="form-label" for="admin-assignment-content">Tank content (required)</label>
+                            <input id="admin-assignment-content" class="form-control" maxlength="@TankContentUi.MaxLength"
+                                   placeholder="e.g. Hydraulic Oil ISO VG 46" @bind="assignmentContent" @bind:event="oninput" required />
+                            <p class="form-text mb-0">Specify the content for the selected customer (max. 120 characters).</p>
+                        </div>
+                    }
                     <div class="d-flex flex-wrap gap-2 mt-3">
-                        <button class="btn btn-primary" @onclick="AssignAsync" disabled="@(!targetId.HasValue)">Assign unit</button>
+                        <button class="btn btn-primary" @onclick="AssignAsync" disabled="@(!CanAssign)">Assign unit</button>
                         <button class="btn btn-outline-primary" @onclick="SaveDetailsAsync">Save details</button>
                     </div>
-                    <p class="form-text mb-0">New units must be allocated to a dealer first. Assigning to a new dealer clears the former customer and salesperson.</p>
+                    <p class="form-text mb-0">New units must be allocated to a dealer first. Assigning to dealer stock clears the customer and tank content. Changing dealer also clears the salesperson.</p>
+                    @if (TankContentUi.CanEdit(unit, AccountRole.Admin))
+                    {
+                        <hr />
+                        <label class="form-label" for="admin-tank-content">Tank content</label>
+                        <input id="admin-tank-content" class="form-control" maxlength="@TankContentUi.MaxLength"
+                               placeholder="e.g. Hydraulic Oil ISO VG 46" @bind="editTankContent" @bind:event="oninput" />
+                        <p class="form-text">Update the current customer's tank content (max. 120 characters).</p>
+                        <button class="btn btn-outline-primary" disabled="@(!TankContentUi.CanSave(unit, AccountRole.Admin, editTankContent))" @onclick="SaveTankContentAsync">Save tank content</button>
+                    }
                 </fieldset>
             }
         </div>
@@ -147,7 +165,7 @@ else
                     <button class="btn btn-outline-secondary" @onclick="ReturnAsync" disabled="@(IsBusy || chosen.OwnershipStatus == "InInventory" || chosen.AccountId == null)">Return to Inventory</button>
                     <button class="btn btn-danger" @onclick="DeleteAsync" disabled="@IsBusy">Delete unit permanently</button>
                 </div>
-                <p class="form-text mb-0">Returning a unit preserves its measurements. Deleting a unit permanently deletes its measurements.</p>
+                <p class="form-text mb-0">Returning a unit clears tank content but preserves its measurements. Deleting a unit permanently deletes its measurements.</p>
                 @if (chosen.AccountId == null && chosen.OwnershipStatus != "InInventory")
                 {
                     <p class="form-text mb-0">A legacy unit without an account must be allocated before returning it to inventory.</p>
@@ -164,12 +182,15 @@ else
     private List<CustomerDto> customers = [];
     private List<AccountDto> accounts = [];
     private List<UnitDto> units = [];
-    private string dealerName = "", customerName = "", unitName = "", unitLocation = "";
+    private string dealerName = "", customerName = "", unitName = "", unitLocation = "", assignmentContent = "", editTankContent = "";
     private Guid? customerDealerId, selectedId, targetId, currentAccountId;
     private CreateAccountDto account = new() { Role = AccountRole.Dealer };
     private string? message;
     private UnitDto? Selected => units.FirstOrDefault(u => u.Id == selectedId);
     private IEnumerable<AccountDto> Targets => OwnershipUi.AdminAssignmentTargets(Selected, accounts, customers).OrderBy(a => a.Role).ThenBy(a => a.Name);
+    private AccountDto? SelectedTarget => Targets.FirstOrDefault(a => a.Id == targetId);
+    private bool CanAssign => SelectedTarget is { } target &&
+        (!TankContentUi.RequiresContent(target.Role) || TankContentUi.IsValid(assignmentContent));
     private bool CanCreateAccount => account.Role is AccountRole.Admin or AccountRole.Dealer or AccountRole.Customer &&
         !string.IsNullOrWhiteSpace(account.Name) && new System.ComponentModel.DataAnnotations.EmailAddressAttribute().IsValid(account.Email) &&
         !string.IsNullOrWhiteSpace(account.TempPassword) && !account.TempPassword.Contains('\0') &&
@@ -221,7 +242,13 @@ else
 
     private void RoleChanged() { account.DealerId = null; account.CustomerId = null; }
     private void DealerChanged() { account.CustomerId = null; }
-    private void UnitChanged() { targetId = null; unitName = Selected?.UnitName ?? ""; unitLocation = Selected?.Location ?? ""; }
+    private void UnitChanged()
+    {
+        targetId = null; unitName = Selected?.UnitName ?? ""; unitLocation = Selected?.Location ?? "";
+        editTankContent = Selected?.TankContent ?? "";
+        AssignmentTargetChanged();
+    }
+    private void AssignmentTargetChanged() => assignmentContent = "";
     private string AccountLabel(AccountDto target)
     {
         var organization = target.Role == AccountRole.Dealer
@@ -260,27 +287,30 @@ else
 
     private async Task AssignAsync()
     {
-        if (IsBusy || Selected is not { } unit || targetId is not Guid target) return;
-        var destination = Targets.FirstOrDefault(a => a.Id == target);
-        if (destination is null) return;
+        if (IsBusy || Selected is not { } unit || !CanAssign || SelectedTarget is not { } destination) return;
+        var target = destination.Id;
+        var content = TankContentUi.RequiresContent(destination.Role) ? assignmentContent.Trim() : null;
         if (destination.Role == AccountRole.Dealer && unit.DealerId.HasValue &&
             (destination.DealerId != unit.DealerId || unit.CustomerId.HasValue || unit.CustomerName != null))
         {
-            if (!await JS.InvokeAsync<bool>("confirm", "Assign this unit to the dealer? The customer assignment will be cleared. A change of dealer also clears the salesperson.")) return;
+            if (!await JS.InvokeAsync<bool>("confirm", "Assign this unit to the dealer? The customer assignment and tank content will be cleared. A change of dealer also clears the salesperson.")) return;
         }
         await MutateAsync(async () =>
         {
-            await Api.AssignUnitAsync(new() { MacAddress = unit.MacAddress, AccountId = target, UnitName = unitName, Location = unitLocation });
+            await Api.AssignUnitAsync(new() { MacAddress = unit.MacAddress, AccountId = target, UnitName = unitName, Location = unitLocation, TankContent = content });
         }, "Unit assigned.");
     }
 
     private Task SaveDetailsAsync() => Selected is not { } unit ? Task.CompletedTask : MutateAsync(
         () => Api.UpdateUnitDetailsAsync(unit.Id, new() { UnitName = unitName, Location = unitLocation }), "Unit details saved.");
 
+    private Task SaveTankContentAsync() => Selected is not { } unit || !TankContentUi.CanSave(unit, AccountRole.Admin, editTankContent) ? Task.CompletedTask : MutateAsync(
+        () => Api.UpdateTankContentAsync(unit.Id, editTankContent.Trim()), "Tank content saved.");
+
     private async Task ReturnAsync()
     {
         if (IsBusy || Selected is not { AccountId: Guid accountId } unit || unit.OwnershipStatus == "InInventory") return;
-        if (await JS.InvokeAsync<bool>("confirm", $"Return {OwnershipUi.UnitLabel(unit)} to Nimatic inventory? Dealer, customer and salesperson access will be removed. Measurements are preserved."))
+        if (await JS.InvokeAsync<bool>("confirm", $"Return {OwnershipUi.UnitLabel(unit)} to Nimatic inventory? Dealer, customer and salesperson access will be removed and tank content cleared. Measurements are preserved."))
             await MutateAsync(() => Api.RemoveUnitFromAccountAsync(accountId,unit.Id), "Unit returned to inventory.");
     }
 

@@ -78,6 +78,10 @@ public class AppDbContext : DbContext
             .HasIndex(u => u.MacAddress)
             .IsUnique();
 
+        modelBuilder.Entity<Unit>()
+            .Property(u => u.TankContent)
+            .HasMaxLength(120);
+
         modelBuilder.Entity<Measurement>()
             .HasOne(m => m.Unit)
             .WithMany(u => u.Measurements)

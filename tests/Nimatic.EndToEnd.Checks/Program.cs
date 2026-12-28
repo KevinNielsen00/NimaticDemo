@@ -159,6 +159,27 @@ if (args.Contains("--history-benchmark"))
 int passed=0;
 void Check(bool ok,string name){if(!ok)throw new Exception("FAIL: "+name);Console.WriteLine("PASS: "+name);passed++;}
 Check(true,"real login for all four roles/fixtures");
+// Old seed passwords must be rejected even when a renamed account still has
+// a matching hash. This synthetic account has no organization or device scope.
+foreach (var retiredPassword in new[] { "Admin123!", "Dealer123!", "Customer123!" })
+{
+    var retired = NewAccount("retired-" + Guid.NewGuid().ToString("N")[..8], AccountRole.Customer);
+    retired.PasswordHash = BCrypt.Net.BCrypt.HashPassword(retiredPassword);
+    using (var scope = app.Services.CreateScope())
+    {
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        db.Accounts.Add(retired);
+        await db.SaveChangesAsync();
+    }
+    using var denied = await http.PostAsJsonAsync("/api/auth/login", new { email=retired.Email, password=retiredPassword });
+    Check(denied.StatusCode == HttpStatusCode.Unauthorized, "retired default password rejected despite matching stored hash");
+    using var rejectedChange = await adminHttp.PutAsJsonAsync("/api/auth/change-password", new { CurrentPassword=pass, NewPassword=retiredPassword });
+    Check(rejectedChange.StatusCode == HttpStatusCode.BadRequest, "retired default password cannot be selected as new password");
+    using var rejectedCreate = await adminHttp.PostAsJsonAsync("/api/admin/accounts", new { Name="Retired password fixture", Email="reject-"+Guid.NewGuid().ToString("N")+"@example.invalid", Role=AccountRole.Admin, TempPassword=retiredPassword });
+    Check(rejectedCreate.StatusCode == HttpStatusCode.BadRequest, "retired default password cannot be used to create account");
+    using var rejectedReset = await adminHttp.PutAsJsonAsync($"/api/admin/accounts/{retired.Id}/password-reset", new { TempPassword=retiredPassword, ExpectedVersion=1L });
+    Check(rejectedReset.StatusCode == HttpStatusCode.BadRequest, "retired default password cannot be used for admin password reset");
+}
 // Re-create a correctly signed pre-upgrade token without the version claim.
 var originalJwt = new JwtSecurityTokenHandler().ReadJwtToken(adminHttp.DefaultRequestHeaders.Authorization!.Parameter);
 var oldFormat = new JwtSecurityToken(fixtureIssuer, fixtureIssuer,
@@ -218,7 +239,7 @@ Check((await Get<UnitDto>(adminHttp,ownerPath)) is { OwnershipStatus:"InInventor
 Check((await adminHttp.PostAsJsonAsync("/api/admin/units/assign",new{MacAddress=mac,AccountId=dealerAccount.Id})).IsSuccessStatusCode,"Admin allocates MQTT-created inventory to dealer via JWT/API");
 var dealerOwned=await Get<UnitDto>(dealerHttp,ownerPath);
 Check(dealerOwned.DealerName==dealer.Name&&dealerOwned.OwnershipStatus=="DealerStock"&&dealerOwned.CustomerName==null,"MQTT-created unit returns dealer ownership via real JWT");
-Check((await dealerHttp.PostAsJsonAsync("/api/dealer/units/assign",new{MacAddress=mac,AccountId=customerAccount.Id,UnitName="E2E test "+idSuffix})).IsSuccessStatusCode,"Dealer assigns MQTT-created unit to customer via JWT/API");
+Check((await dealerHttp.PostAsJsonAsync("/api/dealer/units/assign",new{MacAddress=mac,AccountId=customerAccount.Id,UnitName="E2E test "+idSuffix,TankContent="Hydraulic Oil ISO VG 46"})).IsSuccessStatusCode,"Dealer assigns MQTT-created unit to customer via JWT/API");
 var path=$"/api/units/{unitId}";
 var sellerEmail=$"e2e-seller-{idSuffix}@example.invalid";
 using var sellerCreated=await dealerHttp.PostAsJsonAsync("/api/dealer/salespersons",new{Name="E2E seller",Email=sellerEmail,TempPassword=pass});
@@ -237,10 +258,12 @@ Check((await sellerHttp.GetAsync(path+"/device-status")).IsSuccessStatusCode,"Se
 var sellerDashboard=await Get<List<UnitDto>>(sellerHttp,"/api/units");
 Check(sellerDashboard.Count==1&&sellerDashboard[0].Id==unitId&&sellerDashboard[0].DealerName==dealer.Name&&
     sellerDashboard[0].CustomerName==customer.Name&&sellerDashboard[0].SalespersonName=="E2E seller","Seller dashboard includes all verified ownership names via real JWT");
-Check((await sellerHttp.PostAsJsonAsync("/api/salesperson/units/assign",new{MacAddress=mac,AccountId=secondCustomerAccount.Id})).IsSuccessStatusCode,"Responsible seller assigns unit to another customer in own dealer");
+Check((await sellerHttp.PostAsJsonAsync("/api/salesperson/units/assign",new{MacAddress=mac,AccountId=secondCustomerAccount.Id,TankContent="Second customer oil"})).IsSuccessStatusCode,"Responsible seller assigns unit to another customer in own dealer");
 Check((await Get<UnitDto>(sellerHttp,ownerPath)).CustomerName==secondCustomer.Name,"Seller receives updated customer name after assignment");
 Check((await customerHttp.GetAsync(path+"/device-status")).StatusCode==HttpStatusCode.NotFound,"Original customer loses access after seller assignment");
-Check((await sellerHttp.PostAsJsonAsync("/api/salesperson/units/assign",new{MacAddress=mac,AccountId=customerAccount.Id})).IsSuccessStatusCode,"Seller reassigns unit to original customer without losing responsibility");
+Check((await sellerHttp.PostAsJsonAsync("/api/salesperson/units/assign",new{MacAddress=mac,AccountId=customerAccount.Id,TankContent="Original customer oil"})).IsSuccessStatusCode,"Seller reassigns unit to original customer without losing responsibility");
+Check((await sellerHttp.PatchAsJsonAsync(path+"/tank-content",new{TankContent="Updated oil"})).StatusCode==HttpStatusCode.NoContent,"Responsible seller edits tank content with real JWT");
+Check((await customerHttp.PatchAsJsonAsync(path+"/tank-content",new{TankContent="Forbidden edit"})).StatusCode==HttpStatusCode.Forbidden,"Customer cannot edit tank content with real JWT");
 var raw=Full(mac,65,25);
 await Task.Delay(350);
 await Send("IOT/"+mac,raw);
@@ -249,6 +272,7 @@ Check(await ReadEvent(dealerLive.Events)==unitId&&await ReadEvent(customerLive.E
 await Task.Delay(350);
 Check(!outsiderLive.Events.Reader.TryRead(out _),"unassigned account receives no SignalR unit ID");
 var latest=await Get<MeasurementDto>(adminHttp,path+"/latest");
+Check((await Get<UnitDto>(customerHttp,ownerPath)).TankContent=="Updated oil","MQTT updates preserve manually entered tank content");
 Check(latest.Depth==65&&latest.SignalQuality==25&&latest.NetworkRegistrationSeconds==17&&latest.RunMode==1&&latest.NextSleepSeconds==120,"latest endpoint new telemetry");
 var state=await Get<UnitDeviceStatusDto>(customerHttp,path+"/device-status");
 Check(state.RunMode==1&&state.NextSleepSeconds==120&&state.LastSeenAt.HasValue&&state.ExpectedNextWakeAt==state.LastSeenAt.Value.AddSeconds(120),"customer status and estimated wake");

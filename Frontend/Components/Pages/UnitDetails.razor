@@ -42,6 +42,7 @@ else
         <div class="card mb-3 p-3 shadow-sm">
             <h5>@(string.IsNullOrWhiteSpace(unit.UnitName) ? unit.MacAddress : unit.UnitName)</h5>
             <UnitOwnershipSummary Unit="unit" />
+            <UnitTankContentSummary Unit="unit" />
             @if (managementRoute is not null)
             {
                 <a class="btn btn-outline-primary btn-sm align-self-start" href="@($"{managementRoute}?unitId={unit.Id}")">Manage unit</a>

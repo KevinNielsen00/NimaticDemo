@@ -165,9 +165,14 @@ async Task<List<Frontend.Models.UnitDto>> ListUnits(Account actor)
     response.EnsureSuccessStatusCode();
     return (await response.Content.ReadFromJsonAsync<List<Frontend.Models.UnitDto>>())!;
 }
-Task Assign(string name, Account actor, Unit unit, Account target, HttpStatusCode expected) =>
+Task Assign(string name, Account actor, Unit unit, Account target, HttpStatusCode expected, string? content = "Hydraulic Oil ISO VG 46") =>
     Call(name, HttpMethod.Post, $"/api/{actor.Role.ToString().ToLowerInvariant()}/units/assign", actor, expected,
-        new { unit.MacAddress, AccountId = target.Id });
+        new { unit.MacAddress, AccountId = target.Id, TankContent = target.Role == AccountRole.Customer ? content : null });
+string TankPath(Unit unit) => $"/api/units/{unit.Id}/tank-content";
+Task EditTank(string name, Unit unit, Account? actor, string? value, HttpStatusCode expected) =>
+    Call(name, HttpMethod.Patch, TankPath(unit), actor, expected, new { TankContent = value });
+async Task<string?> ReadTank(Unit unit, Account actor) =>
+    (await GetJson($"/api/units/{unit.Id}", actor)).GetProperty("tankContent").GetString();
 try {
     var status=await Read<Frontend.Models.UnitDeviceStatusDto>(current.Id,"device-status",customerA);
     Check("Customer status DTO and estimated wake round-trip",status.UnitId==current.Id && status.LastSeenAt==at && status.RunMode==1 && status.NextSleepSeconds==110 && status.ExpectedNextWakeAt==at.AddSeconds(110));
@@ -365,16 +370,49 @@ try {
     Check("Dashboard ownership changes from inventory to dealer stock", (await ReadUnit(inventory, dealerA)).OwnershipStatus == "DealerStock");
     await Status("Dealer can now see allocated inventory",inventory.Id,"device-status",dealerA,HttpStatusCode.OK);
     await Status("Customer cannot see dealer-only stock",inventory.Id,"device-status",customerA,HttpStatusCode.NotFound);
-    await Assign("Dealer allocates own stock to customer",dealerA,inventory,customerA,HttpStatusCode.OK);
+    await EditTank("Dealer cannot edit content on stock",inventory,dealerA,"Unused",HttpStatusCode.Conflict);
+    await EditTank("Admin cannot set content on inventory",bareInventory,admin,"Unused",HttpStatusCode.Conflict);
+    await Assign("Customer assignment requires a tank description",dealerA,inventory,customerA,HttpStatusCode.BadRequest,null);
+    await Assign("Customer assignment rejects whitespace",dealerA,inventory,customerA,HttpStatusCode.BadRequest,"  ");
+    await Assign("Customer assignment rejects overlong content",dealerA,inventory,customerA,HttpStatusCode.BadRequest,new string('X',121));
+    await Assign("Customer assignment rejects embedded control characters",dealerA,inventory,customerA,HttpStatusCode.BadRequest,"Oil\nType");
+    Check("Invalid descriptions leave ownership and content unchanged",(await ReadUnit(inventory,dealerA)).OwnershipStatus == "DealerStock" && await ReadTank(inventory,dealerA) == null);
+    await Assign("Dealer allocates own stock to customer",dealerA,inventory,customerA,HttpStatusCode.OK,"  Hydraulic Oil ISO VG 46  ");
     Check("Dashboard ownership changes from dealer stock to customer", (await ReadUnit(inventory, customerA)).CustomerName == ca.Name);
+    Check("Customer receives normalized content", await ReadTank(inventory,customerA) == "Hydraulic Oil ISO VG 46");
     await Status("Customer sees newly assigned device",inventory.Id,"device-status",customerA,HttpStatusCode.OK);
+
+    Check("Legacy customer-assigned unit initially has no content",await ReadTank(current,admin) == null);
+    await EditTank("Unauthenticated content edit rejected",current,null,"Oil",HttpStatusCode.Unauthorized);
+    await EditTank("Customer cannot edit content",current,customerA,"Oil",HttpStatusCode.Forbidden);
+    await EditTank("Other dealer cannot edit content",current,dealerB,"Oil",HttpStatusCode.NotFound);
+    await EditTank("Unassigned seller cannot edit content",current,otherSellerA,"Oil",HttpStatusCode.NotFound);
+    await EditTank("Admin must resolve inconsistent ownership before editing",wrongAccount,admin,"Oil",HttpStatusCode.Conflict);
+    await EditTank("Dealer can add content to a verified legacy account-only assignment",legacyCustomer,dealerA,"Legacy oil",HttpStatusCode.NoContent);
+    Check("Legacy customer receives saved content",await ReadTank(legacyCustomer,customerA) == "Legacy oil");
+    await EditTank("Admin can edit assigned unit content",current,admin,"Admin oil",HttpStatusCode.NoContent);
+    await EditTank("Dealer can edit assigned unit content",current,dealerA,"Dealer oil",HttpStatusCode.NoContent);
+    await EditTank("Responsible seller can edit content",current,sellerA,"  Seller oil  ",HttpStatusCode.NoContent);
+    await EditTank("Content edit rejects blank",current,sellerA," ",HttpStatusCode.BadRequest);
+    await EditTank("Content edit rejects null",current,sellerA,null,HttpStatusCode.BadRequest);
+    await EditTank("Content edit rejects overlong input",current,sellerA,new string('X',121),HttpStatusCode.BadRequest);
+    await EditTank("Content edit rejects embedded NUL",current,sellerA,"Oil\0Type",HttpStatusCode.BadRequest);
+    Check("All permitted roles see the most recent content",await ReadTank(current,admin) == "Seller oil" && await ReadTank(current,dealerA) == "Seller oil" && await ReadTank(current,sellerA) == "Seller oil" && await ReadTank(current,customerA) == "Seller oil");
+    var contentList = await GetJson("/api/units",customerA);
+    Check("Dashboard unit list exposes saved tank content",contentList.EnumerateArray().Single(u => u.GetProperty("id").GetGuid() == current.Id).GetProperty("tankContent").GetString() == "Seller oil");
+    await EditTank("Maximum content length is accepted",current,sellerA,new string('X',120),HttpStatusCode.NoContent);
+    Check("Maximum content length round-trips",(await ReadTank(current,customerA))?.Length == 120);
 
     await Call("Salesperson can edit own unit metadata",HttpMethod.Patch,$"/api/units/{current.Id}/details",sellerA,HttpStatusCode.NoContent,
         new { UnitName="Updated by seller", Location="Test location" });
     await Call("Salesperson cannot edit colleague's unit",HttpMethod.Patch,$"/api/units/{current.Id}/details",otherSellerA,HttpStatusCode.NotFound,
         new { UnitName="Must not change" });
     await Call("Salesperson cannot delete history",HttpMethod.Delete,$"/api/units/{current.Id}/measurements",sellerA,HttpStatusCode.Forbidden);
-    await Assign("Salesperson assigns responsible unit to customer of own dealer",sellerA,current,secondCustomer,HttpStatusCode.OK);
+    Check("Unrelated metadata edit preserves content",(await ReadTank(current,sellerA))?.Length == 120);
+    await Assign("Customer reassignment requires fresh content",sellerA,current,secondCustomer,HttpStatusCode.BadRequest,null);
+    Check("Rejected reassignment leaves existing content and customer intact",(await ReadTank(current,customerA))?.Length == 120);
+    await Assign("Salesperson assigns responsible unit to customer of own dealer",sellerA,current,secondCustomer,HttpStatusCode.OK,"New customer oil");
+    Check("New customer sees only newly specified tank content",await ReadTank(current,secondCustomer) == "New customer oil");
     var movedInfo = await ReadUnit(current, sellerA);
     Check("Customer reassignment updates customer name while retaining salesperson", movedInfo.CustomerName == ca2.Name && movedInfo.SalespersonName == sellerA.Name);
     await Status("Previous customer no longer sees moved unit",current.Id,"device-status",customerA,HttpStatusCode.NotFound);
@@ -400,7 +438,7 @@ try {
     {
         var transferred = await verify.Units.SingleAsync(u => u.Id == current.Id);
         Check("Dealer transfer clears former customer and seller", transferred.DealerId == dbb.Id &&
-            transferred.CustomerId is null && transferred.SalespersonAccountId is null);
+            transferred.CustomerId is null && transferred.SalespersonAccountId is null && transferred.TankContent is null);
     }
     await Call("Admin returns unit to Nimatic inventory",HttpMethod.Delete,
         $"/api/admin/accounts/{dealerB.Id}/units/{current.Id}",admin,HttpStatusCode.NoContent);
@@ -414,6 +452,11 @@ try {
     await Status("Former dealer cannot see returned inventory",current.Id,"device-status",dealerB,HttpStatusCode.NotFound);
     Check("Returned inventory dashboard shows inventory without previous names", (await ReadUnit(current, admin)) is
         { OwnershipStatus: "InInventory", DealerName: null, CustomerName: null, SalespersonName: null });
+    await Assign("Admin can assign an already allocated unit to a customer",admin,customerOnly,customerA,HttpStatusCode.OK,"Admin customer oil");
+    Check("Admin assignment persists content",await ReadTank(customerOnly,customerA) == "Admin customer oil");
+    await Call("Admin returns customer-assigned unit directly to inventory",HttpMethod.Delete,
+        $"/api/admin/accounts/{customerA.Id}/units/{customerOnly.Id}",admin,HttpStatusCode.NoContent);
+    Check("Direct inventory return clears content",await ReadTank(customerOnly,admin) == null);
 
     const string salespersons = "/api/dealer/salespersons";
     string Responsibility(Unit unit) => $"/api/dealer/units/{unit.Id}/salesperson";

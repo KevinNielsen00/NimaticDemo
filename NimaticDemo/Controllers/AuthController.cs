@@ -32,7 +32,10 @@ public class AuthController : ControllerBase
         if (string.IsNullOrWhiteSpace(dto.Email) || string.IsNullOrWhiteSpace(dto.Password))
             return BadRequest("Email og password skal udfyldes.");
 
-        var email = dto.Email.Trim().ToLower();
+        if (PasswordPolicy.IsRetiredDefault(dto.Password) || dto.Password.Contains('\0') || Encoding.UTF8.GetByteCount(dto.Password) > 72)
+            return Unauthorized("Forkert email eller password.");
+
+        var email = dto.Email.Trim().ToLowerInvariant();
 
         var account = await _db.Accounts.FirstOrDefaultAsync(a => a.Email == email);
         if (account == null || !account.IsActive)
@@ -62,6 +65,9 @@ public class AuthController : ControllerBase
 
         if (dto.NewPassword.Length < 8 || Encoding.UTF8.GetByteCount(dto.NewPassword) > 72 || dto.NewPassword.Contains('\0'))
             return BadRequest("New password must be at least 8 characters and no more than 72 UTF-8 bytes.");
+
+        if (PasswordPolicy.IsRetiredDefault(dto.NewPassword))
+            return BadRequest("Choose a password other than a retired default password.");
 
         var sub = User.FindFirstValue(ClaimTypes.NameIdentifier)
                   ?? User.FindFirstValue(System.IdentityModel.Tokens.Jwt.JwtRegisteredClaimNames.Sub);
