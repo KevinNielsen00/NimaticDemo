@@ -9,5 +9,6 @@
     <ProjectReference Include="../../NimaticDemo/Backend.csproj" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" Version="10.0.5" />
     <Compile Include="../Shared/LocalTestDatabase.cs" Link="LocalTestDatabase.cs" />
+    <Compile Include="../../Frontend/Services/MeasurementDownloadService.cs" Link="Frontend/MeasurementDownloadService.cs" />
   </ItemGroup>
 </Project>

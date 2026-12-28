@@ -4,6 +4,13 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$repo = Split-Path -Parent $PSScriptRoot
+$frontendCsv = Join-Path $repo 'Frontend/Services/MeasurementCsv.cs'
+$backendCsv = Join-Path $repo 'NimaticDemo/Services/MeasurementCsv.cs'
+if ((Get-FileHash -LiteralPath $frontendCsv).Hash -ne (Get-FileHash -LiteralPath $backendCsv).Hash) {
+    throw 'CSV formatter copies differ; keep both Docker project contexts consistent.'
+}
+Write-Host 'CSV formatter parity verified.'
 $checks = @('Parser', 'Telemetry', 'Frontend')
 if ($Integration) {
     if ([string]::IsNullOrWhiteSpace($env:NIMATIC_TEST_DB_PASSWORD)) {

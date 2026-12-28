@@ -17,6 +17,8 @@ await using var testDatabase = await LocalTestDatabase.CreateAsync();
 var connection = testDatabase.ConnectionString;
 const string previousMigration = "20261018210819_AddUnitCustomerId";
 const string newMigration = "20261227222940_AddMqttDeviceTelemetry";
+const string accountMigration = "20261228010910_AddAccountLifecycle";
+const string paginationMigration = "20261228015710_AddMeasurementHistoryPagination";
 const string mac = "82C93FE80300";
 const string newMac = "AABBCCDDEEFF";
 const string legacy = """{"L":27,"C":6,"P":3.3,"T":19.2,"D":"82C93FE80300"}""";
@@ -53,6 +55,13 @@ await using (var baseline = new AppDbContext(options))
     await baseline.Database.ExecuteSqlInterpolatedAsync($"""INSERT INTO "Measurements" ("Id","UnitId","Battery","Depth","MeasuredAt","Restarts","Temperature") VALUES ({oldMeasurementId},{oldId},{3.6m},{44},{receivedAt},{1},{21.5m})""");
     await baseline.Database.MigrateAsync();
     Check("Telemetry migration applied", (await baseline.Database.GetAppliedMigrationsAsync()).Contains(newMigration));
+    Check("History pagination migration applied", (await baseline.Database.GetAppliedMigrationsAsync()).Contains(paginationMigration));
+    var index = await baseline.Database.SqlQueryRaw<string>("""SELECT indexdef AS "Value" FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'IX_Measurements_UnitId_MeasuredAt_Id'""").SingleAsync();
+    Check("History index matches unit and descending timestamp/id ordering", index.Contains("(\"UnitId\", \"MeasuredAt\" DESC, \"Id\" DESC)"));
+    await baseline.GetService<IMigrator>().MigrateAsync(accountMigration);
+    Check("Pagination rollback restores old index without changing rows", await baseline.Measurements.AnyAsync(m => m.Id == oldMeasurementId) &&
+        (await baseline.Database.SqlQueryRaw<string>("""SELECT indexname AS "Value" FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'IX_Measurements_UnitId_MeasuredAt'""").ToListAsync()).Count == 1);
+    await baseline.Database.MigrateAsync();
 }
 await using (var verification = new AppDbContext(options))
 {

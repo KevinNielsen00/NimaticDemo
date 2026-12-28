@@ -20,6 +20,7 @@ using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
+using Frontend.Services;
 
 await using var testDatabase = await LocalTestDatabase.CreateAsync();
 var connectionString = testDatabase.ConnectionString;
@@ -112,9 +113,15 @@ if (args.Contains("--browser-preview"))
         await Task.Delay(250);
     }
     if(fixtureUnits.Length!=2) throw new Exception("Preview MQTT fixture did not arrive");
+    using (var scope = app.Services.CreateScope())
+    {
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var primary = await db.Units.Where(u => u.MacAddress == mac).Select(u => u.Id).SingleAsync();
+        await HistoryAcceptance.SeedAsync(db, primary, 136);
+    }
     Console.WriteLine("BROWSER_PREVIEW "+JsonSerializer.Serialize(new{ Api=apiUrl, Control=control.FullName, Password=pass,
         Admin=admin.Email, Dealer=dealerAccount.Email, Customer=customerAccount.Email, SecondCustomer=secondCustomerAccount.Email, Outsider=outsider.Email,
-        DealerName=dealer.Name, CustomerName=customer.Name, SecondCustomerName=secondCustomer.Name, Mac=mac, OtherMac=otherMac }));
+        DealerName=dealer.Name, CustomerName=customer.Name, SecondCustomerName=secondCustomer.Name, Mac=mac, OtherMac=otherMac, HistoryCount=137 }));
     try
     {
         var end=DateTime.UtcNow.AddMinutes(25);
@@ -143,6 +150,12 @@ async Task<HttpClient> Login(Account a, string? password=null, bool? mustChange=
     return new HttpClient{BaseAddress=new Uri(apiUrl),DefaultRequestHeaders={Authorization=new AuthenticationHeaderValue("Bearer",token)}};
 }
 using var adminHttp=await Login(admin);using var dealerHttp=await Login(dealerAccount);using var customerHttp=await Login(customerAccount);using var outsiderHttp=await Login(outsider);
+if (args.Contains("--history-benchmark"))
+{
+    try { await HistoryAcceptance.RunBenchmarkAsync(app, apiUrl, customerHttp, dealer.Id, customer.Id, customerAccount.Id, connectionString); }
+    finally { await app.StopAsync(); }
+    return;
+}
 int passed=0;
 void Check(bool ok,string name){if(!ok)throw new Exception("FAIL: "+name);Console.WriteLine("PASS: "+name);passed++;}
 Check(true,"real login for all four roles/fixtures");
@@ -271,8 +284,25 @@ Check(await Event()==unitId,"new telemetry resumes after legacy");
 Check(await ReadEvent(dealerLive.Events)==unitId&&await ReadEvent(customerLive.Events)==unitId&&await ReadEvent(sellerLive.Events)==unitId,"assigned connections remain live");
 var finalHistory=await Get<List<MeasurementDto>>(adminHttp,path+"/measurements");
 Check(finalHistory.Count==4&&finalHistory[0].SignalQuality==25,"history contains all valid MQTT messages");
+var pageHistory = await Get<MeasurementPageDto>(customerHttp,path+"/measurements/page");
+Check(pageHistory.TotalCount == 4 && pageHistory.Items[0].Depth == 65 && pageHistory.Items.All(m => m.NetworkRegistrationSeconds == null),"real JWT paginated history includes latest MQTT row and customer redaction");
+await using var csvProxy = await HistoryAcceptance.StartProxyAsync(apiUrl);
+using var csvBrowser = new HttpClient { BaseAddress = new Uri(csvProxy.Urls.Single()) };
+var downloads = csvProxy.Services.GetRequiredService<MeasurementDownloadService>();
+using (var lease = downloads.Create(unitId,"UTC",customerHttp.DefaultRequestHeaders.Authorization!.Parameter!))
+using (var request = HistoryAcceptance.DownloadRequest(lease.Key))
+using (var response = await csvBrowser.SendAsync(request,HttpCompletionOption.ResponseHeadersRead))
+{
+    var lines = (await response.Content.ReadAsStringAsync()).TrimStart('\uFEFF').Split("\r\n",StringSplitOptions.RemoveEmptyEntries);
+    Check(response.IsSuccessStatusCode && await lease.Completion && lines.Length == 5 && lines.All(line => line.Split(';').Length == 9),"native proxy with real customer JWT transmits all MQTT history without technical registration");
+}
+using (var response = await sellerHttp.GetAsync(path+"/measurements/export"))
+    Check(response.IsSuccessStatusCode && (await response.Content.ReadAsStringAsync()).Contains("Network Registration (s)"),"assigned salesperson real JWT exports own unit");
+using (var response = await outsiderHttp.GetAsync(path+"/measurements/export"))
+    Check(response.StatusCode == HttpStatusCode.NotFound,"outsider JWT cannot export another unit");
 Check((await dealerHttp.PutAsJsonAsync($"/api/dealer/units/{unitId}/salesperson",new{SalespersonAccountId=(Guid?)null})).StatusCode==HttpStatusCode.NoContent,"Dealer removes seller responsibility via real JWT");
 Check((await sellerHttp.GetAsync(path+"/measurements")).StatusCode==HttpStatusCode.NotFound,"Existing seller JWT no longer permits unit access");
+Check((await sellerHttp.GetAsync(path+"/measurements/export")).StatusCode==HttpStatusCode.NotFound,"removed seller JWT cannot export previous responsibility");
 Check((await customerHttp.GetAsync(path+"/measurements")).IsSuccessStatusCode,"Customer retains access and history after seller responsibility removal");
 var finalOwner=await Get<UnitDto>(customerHttp,ownerPath);
 Check(finalOwner.CustomerName==customer.Name&&finalOwner.DealerName==dealer.Name&&finalOwner.SalespersonName==null&&
@@ -306,7 +336,11 @@ async Task<bool> HubDenied(HttpClient client)
     catch(HttpRequestException ex) when(ex.StatusCode==HttpStatusCode.Unauthorized) { return true; }
     return false;
 }
+using var revokedDownload = downloads.Create(unitId,"UTC",customerHttp.DefaultRequestHeaders.Authorization!.Parameter!);
 Check((await dealerHttp.PutAsJsonAsync($"/api/dealer/accounts/{customerAccount.Id}/status",new{IsActive=false,ExpectedVersion=1})).StatusCode==HttpStatusCode.NoContent,"dealer deactivates customer through actual JWT management API");
+using (var request = HistoryAcceptance.DownloadRequest(revokedDownload.Key))
+using (var response = await csvBrowser.SendAsync(request))
+    Check(response.StatusCode == HttpStatusCode.Unauthorized && !await revokedDownload.Completion,"pre-issued native download ticket cannot bypass actual JWT revocation");
 Check(await NoLogin(customerAccount),"inactive customer cannot log in with correct password");
 Check((await customerHttp.GetAsync(path+"/measurements")).StatusCode==HttpStatusCode.Unauthorized &&
     (await customerHttp.GetAsync("/api/settings")).StatusCode==HttpStatusCode.Unauthorized &&
@@ -371,5 +405,6 @@ foreach(var (a,session,password,protectedPath) in new[] {
     Check((await refreshed.GetAsync(protectedPath)).IsSuccessStatusCode && (await pending.GetAsync(protectedPath)).StatusCode==HttpStatusCode.Unauthorized,"first login reset requires a new JWT");
 }
 Console.WriteLine($"End-to-end checks passed: {passed}");
+await csvProxy.StopAsync();
 await hub.StopAsync();
 await app.StopAsync();

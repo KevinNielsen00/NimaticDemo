@@ -85,7 +85,8 @@ public class AppDbContext : DbContext
             .OnDelete(DeleteBehavior.Cascade);
 
         modelBuilder.Entity<Measurement>()
-            .HasIndex(m => new { m.UnitId, m.MeasuredAt });
+            .HasIndex(m => new { m.UnitId, m.MeasuredAt, m.Id })
+            .IsDescending(false, true, true);
 
         modelBuilder.Entity<UnitDeviceState>(state =>
         {

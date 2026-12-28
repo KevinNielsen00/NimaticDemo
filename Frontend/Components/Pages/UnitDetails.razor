@@ -6,17 +6,23 @@
 @inject AuthenticationStateProvider AuthStateProvider
 @inject NavigationManager Navigation
 @inject IJSRuntime JS
+@inject MeasurementDownloadService Downloads
+@using Nimatic.Shared
 @implements IAsyncDisposable
 @using Microsoft.AspNetCore.SignalR.Client
 
 <div class="d-flex align-items-center justify-content-between gap-2 mb-3">
     <h3 class="mb-0">Unit Details</h3>
-    <button class="btn btn-outline-secondary btn-sm" @onclick="RefreshCurrentAsync" disabled="@(isLoading || isDeleting)">Refresh</button>
+    <button class="btn btn-outline-secondary btn-sm" @onclick="RefreshCurrentAsync" disabled="@HistoryBusy">Refresh</button>
 </div>
 
 @if (!string.IsNullOrEmpty(liveUpdateMessage))
 {
     <div class="alert alert-warning py-2" role="status">@liveUpdateMessage</div>
+}
+@if (!string.IsNullOrEmpty(liveRefreshError))
+{
+    <div class="alert alert-warning py-2" role="status">@liveRefreshError</div>
 }
 
 @if (isLoading)
@@ -85,25 +91,53 @@ else
 
     <h5>Measurement History</h5>
 
+    @if (historyPaused)
+    {
+        <div class="alert alert-info py-2 d-flex flex-wrap justify-content-between align-items-center gap-2" role="status">
+            <span>New measurements received. This history page is unchanged until you refresh or navigate.</span>
+            <button type="button" class="btn btn-outline-primary btn-sm" disabled="@HistoryBusy" @onclick="() => LoadHistoryPageAsync(history.Page, history.PageSize)">Refresh history</button>
+        </div>
+    }
+
+    <MeasurementHistoryPager History="history" Busy="HistoryBusy" ShowNavigation="false" PageSizeChanged="ChangePageSizeAsync" />
+    @if (historyLoading)
+    {
+        <p class="small text-body-secondary" role="status">Loading measurement history...</p>
+    }
+    @if (!string.IsNullOrEmpty(historyError))
+    {
+        <div class="alert alert-warning" role="alert">@historyError</div>
+    }
+    @if (!string.IsNullOrEmpty(exportError))
+    {
+        <div class="alert alert-danger py-2" role="alert">@exportError</div>
+    }
+    @if (!string.IsNullOrEmpty(exportMessage))
+    {
+        <div class="alert alert-info py-2" role="status">@exportMessage</div>
+    }
+
     @if (measurements.Count == 0)
     {
-        <p>No measurements found for this unit.</p>
+        <p>@(history.TotalCount == 0 ? "No measurements found for this unit." : "No measurements on this page. Select another page or refresh.")</p>
     }
     else
     {
-    <p class="small text-body-secondary">Showing up to 100 most recent measurements.</p>
-    <div class="mb-3 d-flex gap-2">
+    <div class="mb-3 d-flex flex-wrap gap-2">
         <button class="btn btn-success"
                 @onclick="ExportMeasurementsAsync"
-                disabled="@isExporting">
-            @(isExporting ? "Exporting..." : "Export displayed history (CSV)")
+                disabled="@HistoryBusy">
+            @(isExporting && !exportingAll ? "Exporting..." : "Export Current Page (CSV)")
+        </button>
+        <button class="btn btn-outline-success" @onclick="ExportAllMeasurementsAsync" disabled="@HistoryBusy">
+            @(isExporting && exportingAll ? "Downloading..." : "Export All Data (CSV)")
         </button>
 
         @if (canDeleteMeasurements)
         {
         <button class="btn btn-danger"
                 @onclick="DeleteMeasurementsAsync"
-                disabled="@isDeleting">
+                disabled="@HistoryBusy">
             @(isDeleting ? "Deleting..." : "Delete Measurement Data")
         </button>
         }
@@ -155,6 +189,7 @@ else
     </table>
     </div>
     }
+    <MeasurementHistoryPager History="history" Busy="HistoryBusy" ShowSummary="false" PageChanged="ChangePageAsync" />
 }
 
 <style>
@@ -197,7 +232,11 @@ else
     [Parameter]
     public Guid Id { get; set; }
 
-    private List<MeasurementDto> measurements = new();
+    private MeasurementPageDto history = new();
+    private List<MeasurementDto> measurements => history.Items;
+    private bool historyLoading, isRefreshing, pendingLiveRefresh, pendingFullRefresh, drainingRefreshes, historyPaused;
+    private string? historyError;
+    private bool HistoryBusy => isLoading || historyLoading || isRefreshing || isDeleting || isExporting;
     private UnitDto? unit;
     private MeasurementDto? latestMeasurement;
     private UnitDeviceStatusDto? deviceStatus;
@@ -212,10 +251,11 @@ else
     private string? modeConfigurationTime;
     private string? timingConfigurationTime;
     private string? liveUpdateMessage;
+    private string? liveRefreshError;
 
     private bool isLoading = true;
     private string? errorMessage;
-    private Guid? loadedUnitId;
+    private Guid? loadedUnitId, requestedUnitId;
     private bool initializing;
     private bool disposed;
     private long refreshVersion;
@@ -227,14 +267,25 @@ else
 
     protected override void OnParametersSet()
     {
-        if (loadedUnitId == Id)
+        if (requestedUnitId == Id)
             return;
 
         // A route change must never display the previous unit's measurements or configuration.
+        requestedUnitId = Id;
+        loadedUnitId = null;
         refreshVersion++;
         isLoading = true;
         errorMessage = null;
-        measurements.Clear();
+        history = new();
+        historyError = null;
+        historyLoading = false;
+        isRefreshing = false;
+        pendingLiveRefresh = false;
+        pendingFullRefresh = false;
+        historyPaused = false;
+        liveRefreshError = null;
+        activeDownload?.Dispose();
+        exportMessage = exportError = null;
         unit = null;
         latestMeasurement = null;
         latestMeasurementTime = "";
@@ -303,7 +354,7 @@ else
         connection.On<Guid>("MeasurementUpdated", unitId => InvokeAsync(async () =>
         {
             if (!disposed && unitId == Id)
-                await RefreshUnitAsync(unitId);
+                await RequestLiveRefreshAsync(unitId);
         }));
         connection.Reconnecting += _ => InvokeAsync(() =>
         {
@@ -315,7 +366,7 @@ else
         {
             if (disposed) return;
             liveUpdateMessage = null;
-            await RefreshUnitAsync(Id);
+            await RequestLiveRefreshAsync(Id, fullRefresh: true);
         });
         connection.Closed += _ => InvokeAsync(() =>
         {
@@ -337,7 +388,34 @@ else
         }
     }
 
-    private Task RefreshCurrentAsync() => RefreshUnitAsync(Id);
+    private Task RefreshCurrentAsync() => HistoryBusy ? Task.CompletedTask : RefreshUnitAsync(Id);
+
+    private async Task RequestLiveRefreshAsync(Guid unitId, bool fullRefresh = false)
+    {
+        if (disposed || Id != unitId) return;
+        pendingLiveRefresh = true;
+        pendingFullRefresh |= fullRefresh;
+        await DrainPendingRefreshAsync();
+    }
+
+    private async Task DrainPendingRefreshAsync()
+    {
+        if (disposed || drainingRefreshes || HistoryBusy || !pendingLiveRefresh) return;
+        drainingRefreshes = true;
+        try
+        {
+            // Coalesce bursts into at most one pending refresh rather than
+            // nesting refresh tasks indefinitely during sustained MQTT traffic.
+            while (!disposed && !HistoryBusy && pendingLiveRefresh)
+            {
+                var full = pendingFullRefresh || unit is null || errorMessage is not null;
+                pendingLiveRefresh = pendingFullRefresh = false;
+                if (full) await RefreshUnitAsync(Id);
+                else await RefreshLiveMeasurementsAsync(Id);
+            }
+        }
+        finally { drainingRefreshes = false; }
+    }
 
     private bool IsCurrentRefresh(Guid unitId, long version) =>
         !disposed && Id == unitId && refreshVersion == version;
@@ -347,28 +425,30 @@ else
         if (disposed || unitId != Id) return;
 
         var version = ++refreshVersion;
+        isRefreshing = true;
         errorMessage = null;
+        liveRefreshError = null;
+        historyError = null;
 
         try
         {
             var refreshedUnit = await ApiService.GetUnitAsync(unitId);
             if (!IsCurrentRefresh(unitId, version)) return;
             unit = refreshedUnit;
-            var newMeasurements = await ApiService.GetMeasurementsAsync(unitId);
+            var newHistory = await MeasurementHistoryUi.ReadPageAsync(ApiService, unitId, history.Page, history.PageSize);
             if (!IsCurrentRefresh(unitId, version)) return;
 
-            var formattedTimes = new Dictionary<DateTime, string>();
-            foreach (var measurement in newMeasurements)
-            {
-                formattedTimes[measurement.MeasuredAt] =
-                    await FormatMeasuredAtAsync(measurement.MeasuredAt);
-                if (!IsCurrentRefresh(unitId, version)) return;
-            }
-
-            measurements = newMeasurements;
-            latestMeasurement = measurements.FirstOrDefault();
+            var newest = newHistory.TotalCount == 0 ? null : newHistory.Page == 1
+                ? newHistory.Items.FirstOrDefault() : await ApiService.GetLatestMeasurementAsync(unitId);
+            if (!IsCurrentRefresh(unitId, version)) return;
+            var formattedTimes = await MeasurementTimeFormatter.FormatAsync(JS,
+                newHistory.Items.Select(m => (DateTime?)m.MeasuredAt).Append(newest?.MeasuredAt));
+            if (!IsCurrentRefresh(unitId, version)) return;
+            history = newHistory;
+            historyPaused = false;
+            latestMeasurement = newest;
             measurementTimes = formattedTimes;
-            latestMeasurementTime = latestMeasurement is null ? "" : formattedTimes[latestMeasurement.MeasuredAt];
+            latestMeasurementTime = MeasurementTimeFormatter.Get(formattedTimes, newest?.MeasuredAt) ?? "";
 
             await LoadDeviceTelemetryAsync(unitId, version);
         }
@@ -377,6 +457,11 @@ else
             if (IsCurrentRefresh(unitId, version))
             {
                 unit = null;
+                history = new() { PageSize = history.PageSize };
+                latestMeasurement = null;
+                latestMeasurementTime = "";
+                measurementTimes.Clear();
+                ClearDeviceTelemetry();
                 errorMessage = $"Error: {ex.Message}";
             }
         }
@@ -385,7 +470,120 @@ else
             if (IsCurrentRefresh(unitId, version))
             {
                 isLoading = false;
+                isRefreshing = false;
                 StateHasChanged();
+                await DrainPendingRefreshAsync();
+            }
+        }
+    }
+
+    private async Task RefreshLiveMeasurementsAsync(Guid unitId)
+    {
+        if (disposed || unitId != Id) return;
+        var version = ++refreshVersion;
+        isRefreshing = true;
+        liveRefreshError = null;
+        StateHasChanged();
+        try
+        {
+            var update = await MeasurementHistoryUi.ReadLiveAsync(ApiService, unitId, history);
+            if (!IsCurrentRefresh(unitId, version)) return;
+            var timestamps = (update.Replacement?.Items ?? []).Select(m => (DateTime?)m.MeasuredAt)
+                .Append(update.Latest?.MeasuredAt);
+            var formatted = await MeasurementTimeFormatter.FormatAsync(JS, timestamps);
+            if (!IsCurrentRefresh(unitId, version)) return;
+            if (update.Replacement is { } replacement)
+            {
+                history = replacement;
+                measurementTimes = formatted;
+                historyError = null;
+            }
+            historyPaused = update.HistoryPaused;
+            latestMeasurement = update.Latest;
+            latestMeasurementTime = MeasurementTimeFormatter.Get(formatted, update.Latest?.MeasuredAt) ?? "";
+            await LoadDeviceTelemetryAsync(unitId, version);
+        }
+        catch (HttpRequestException ex) when (IsAccessFailure(ex))
+        {
+            if (IsCurrentRefresh(unitId, version)) ClearInaccessibleUnit();
+        }
+        catch (Exception)
+        {
+            if (IsCurrentRefresh(unitId, version))
+                liveRefreshError = "Live measurement update failed. You can refresh manually.";
+        }
+        finally
+        {
+            if (IsCurrentRefresh(unitId, version))
+            {
+                isRefreshing = false;
+                StateHasChanged();
+            }
+        }
+    }
+
+    private static bool IsAccessFailure(HttpRequestException ex) => ex.StatusCode is
+        System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.NotFound;
+
+    private void ClearInaccessibleUnit()
+    {
+        history = new() { PageSize = history.PageSize };
+        historyPaused = false;
+        measurementTimes.Clear();
+        unit = null;
+        latestMeasurement = null;
+        latestMeasurementTime = "";
+        ClearDeviceTelemetry();
+        errorMessage = "This unit is no longer accessible.";
+    }
+
+    private Task ChangePageAsync(int page) => page == history.Page || page < 1 || page > MeasurementHistoryUi.LastPage(history)
+        ? Task.CompletedTask : LoadHistoryPageAsync(page, history.PageSize);
+
+    private Task ChangePageSizeAsync(int size) => size == history.PageSize || !MeasurementHistoryUi.IsPageSizeAllowed(size)
+        ? Task.CompletedTask : LoadHistoryPageAsync(1, size);
+
+    private async Task LoadHistoryPageAsync(int page, int size)
+    {
+        if (disposed || HistoryBusy) return;
+        var unitId = Id;
+        var version = ++refreshVersion;
+        historyLoading = true;
+        historyError = null;
+        try
+        {
+            var next = await MeasurementHistoryUi.ReadPageAsync(ApiService, unitId, page, size);
+            if (!IsCurrentRefresh(unitId, version)) return;
+            var times = await MeasurementTimeFormatter.FormatAsync(JS, next.Items.Select(m => (DateTime?)m.MeasuredAt));
+            if (!IsCurrentRefresh(unitId, version)) return;
+            history = next;
+            historyPaused = false;
+            measurementTimes = times;
+            if (next.Page == 1)
+            {
+                latestMeasurement = next.Items.FirstOrDefault();
+                latestMeasurementTime = latestMeasurement is null ? "" : times[latestMeasurement.MeasuredAt];
+            }
+        }
+        catch (HttpRequestException ex) when (IsAccessFailure(ex))
+        {
+            if (IsCurrentRefresh(unitId, version))
+            {
+                ClearInaccessibleUnit();
+            }
+        }
+        catch (Exception)
+        {
+            if (IsCurrentRefresh(unitId, version))
+                historyError = "Could not load measurement history. Please try again.";
+        }
+        finally
+        {
+            if (IsCurrentRefresh(unitId, version))
+            {
+                historyLoading = false;
+                StateHasChanged();
+                await DrainPendingRefreshAsync();
             }
         }
     }
@@ -395,14 +593,15 @@ else
         try
         {
             var status = await ApiService.GetDeviceStatusAsync(unitId);
-            var lastSeen = await FormatOptionalTimeAsync(status?.LastSeenAt);
-            var expectedWake = await FormatOptionalTimeAsync(status?.ExpectedNextWakeAt);
+            if (!IsCurrentRefresh(unitId, version)) return;
+            var times = await MeasurementTimeFormatter.FormatAsync(JS, new[] { status?.LastSeenAt, status?.ExpectedNextWakeAt });
             if (!IsCurrentRefresh(unitId, version)) return;
             deviceStatus = status;
-            lastSeenTime = lastSeen;
-            expectedWakeTime = expectedWake;
+            lastSeenTime = MeasurementTimeFormatter.Get(times, status?.LastSeenAt);
+            expectedWakeTime = MeasurementTimeFormatter.Get(times, status?.ExpectedNextWakeAt);
             statusError = null;
         }
+        catch (HttpRequestException ex) when (IsAccessFailure(ex)) { throw; }
         catch (Exception)
         {
             if (!IsCurrentRefresh(unitId, version)) return;
@@ -418,12 +617,12 @@ else
         try
         {
             var configuration = await ApiService.GetDeviceConfigurationAsync(unitId);
-            var modeTime = await FormatOptionalTimeAsync(configuration?.ModeConfigurationReceivedAt);
-            var timingTime = await FormatOptionalTimeAsync(configuration?.TimingConfigurationReceivedAt);
+            if (!IsCurrentRefresh(unitId, version)) return;
+            var times = await MeasurementTimeFormatter.FormatAsync(JS, new[] { configuration?.ModeConfigurationReceivedAt, configuration?.TimingConfigurationReceivedAt });
             if (!IsCurrentRefresh(unitId, version)) return;
             deviceConfiguration = configuration;
-            modeConfigurationTime = modeTime;
-            timingConfigurationTime = timingTime;
+            modeConfigurationTime = MeasurementTimeFormatter.Get(times, configuration?.ModeConfigurationReceivedAt);
+            timingConfigurationTime = MeasurementTimeFormatter.Get(times, configuration?.TimingConfigurationReceivedAt);
             configurationError = null;
         }
         catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Forbidden)
@@ -435,6 +634,7 @@ else
             timingConfigurationTime = null;
             configurationError = null;
         }
+        catch (HttpRequestException ex) when (IsAccessFailure(ex)) { throw; }
         catch (Exception)
         {
             if (!IsCurrentRefresh(unitId, version)) return;
@@ -460,6 +660,7 @@ else
     public async ValueTask DisposeAsync()
     {
         disposed = true;
+        activeDownload?.Dispose();
         refreshVersion++;
         if (hubConnection is not null)
         {
@@ -488,62 +689,43 @@ else
         return "High level";
     }
 
-    private async Task<string> FormatMeasuredAtAsync(DateTime measuredAt)
-    {
-        var utcTime = DateTime.SpecifyKind(measuredAt, DateTimeKind.Utc);
-
-        return await JS.InvokeAsync<string>(
-            "timeZoneManager.formatDateTime",
-            utcTime.ToString("O"));
-    }
-
-    private async Task<string?> FormatOptionalTimeAsync(DateTime? time) =>
-        time.HasValue ? await FormatMeasuredAtAsync(time.Value) : null;
-
-    private bool isExporting;
+    private bool isExporting, exportingAll;
+    private string? exportMessage, exportError;
+    private MeasurementDownloadService.Download? activeDownload;
 
     private async Task ExportMeasurementsAsync()
     {
+        if (disposed || isExporting || historyLoading || isRefreshing) return;
         if (measurements.Count == 0)
         {
-            errorMessage = "Der er ingen measurements at eksportere.";
+            exportError = "There are no measurements to export.";
             return;
         }
 
+        var unitId = Id;
+        var snapshot = measurements.ToArray();
+        var technical = canViewTechnicalConfiguration;
         isExporting = true;
-        errorMessage = null;
+        exportingAll = false;
+        exportMessage = exportError = null;
 
         try
         {
-            var culture = System.Globalization.CultureInfo.GetCultureInfo("da-DK");
+            var zoneId = await JS.InvokeAsync<string>("timeZoneManager.loadTimeZone");
+            if (disposed || Id != unitId) return;
+            if (!MeasurementCsv.TryTimeZone(zoneId, out var zone))
+                throw new InvalidOperationException("Select a supported time zone in Settings.");
             var csv = new System.Text.StringBuilder();
-
-            // Semikolon fungerer bedst med dansk Excel
-            csv.AppendLine(
-                "Level;Depth (cm);Restarts;Battery;Temperature (°C);Measured At;CSQ;Run Mode;Sleep (s)" +
-                (canViewTechnicalConfiguration ? ";Network Registration (s)" : ""));
-
-            foreach (var measurement in measurements)
+            csv.Append(MeasurementCsv.Header(technical)).Append("\r\n");
+            foreach (var measurement in snapshot)
             {
-                var row = string.Join(";",
-                    measurement.FillPercentage.ToString("0.0", culture),
-                    measurement.Depth.ToString(culture),
-                    measurement.Restarts.ToString(culture),
-                    measurement.Battery.ToString("0.00", culture),
-                    measurement.Temperature.ToString("0.0", culture),
-                    measurement.MeasuredAt
-                        .ToLocalTime()
-                        .ToString("dd-MM-yyyy HH:mm:ss", culture),
-                    measurement.SignalQuality?.ToString(culture) ?? "",
-                    measurement.RunMode?.ToString(culture) ?? "",
-                    measurement.NextSleepSeconds?.ToString(culture) ?? "");
-                if (canViewTechnicalConfiguration)
-                    row += ";" + (measurement.NetworkRegistrationSeconds?.ToString(culture) ?? "");
-                csv.AppendLine(row);
+                csv.Append(MeasurementCsv.Row(measurement.FillPercentage, measurement.Depth, measurement.Restarts,
+                    measurement.Battery, measurement.Temperature, measurement.MeasuredAt, measurement.SignalQuality,
+                    measurement.RunMode, measurement.NextSleepSeconds, measurement.NetworkRegistrationSeconds, zone, technical)).Append("\r\n");
             }
 
             var fileName =
-                $"measurement-history-{Id:N}-{DateTime.Now:yyyyMMdd-HHmmss}.csv";
+                $"measurement-history-{unitId:N}-{DateTime.UtcNow:yyyyMMdd-HHmmss}-page-{history.Page}.csv";
 
             await JS.InvokeVoidAsync(
                 "fileDownload.downloadTextFile",
@@ -553,11 +735,60 @@ else
         }
         catch (Exception ex)
         {
-            errorMessage = $"Export fejlede: {ex.Message}";
+            if (!disposed && Id == unitId) exportError = $"Export failed: {ex.Message}";
         }
         finally
         {
             isExporting = false;
+            await DrainPendingRefreshAsync();
+        }
+    }
+
+    private Task ExportAllMeasurementsAsync() => ExportAllAsync();
+
+    private async Task<bool> ExportAllAsync()
+    {
+        if (disposed || isExporting || historyLoading || isRefreshing) return false;
+        var unitId = Id;
+        isExporting = exportingAll = true;
+        exportError = null;
+        exportMessage = "Preparing full measurement export...";
+        StateHasChanged();
+        try
+        {
+            var zoneId = await JS.InvokeAsync<string>("timeZoneManager.loadTimeZone");
+            var token = await AuthService.GetTokenAsync();
+            if (disposed || Id != unitId) return false;
+            if (!MeasurementCsv.TryTimeZone(zoneId, out _))
+                throw new InvalidOperationException("Select a supported time zone in Settings.");
+            if (string.IsNullOrWhiteSpace(token)) throw new InvalidOperationException("Sign in again before exporting.");
+            using var download = Downloads.Create(unitId, zoneId, token);
+            activeDownload = download;
+            await JS.InvokeVoidAsync("fileDownload.startMeasurementDownload", download.Key);
+            if (disposed || Id != unitId) return false;
+            exportMessage = "Downloading all measurements...";
+            StateHasChanged();
+            var success = await download.Completion;
+            if (disposed || Id != unitId) return false;
+            exportMessage = success ? "Full export sent. Check your browser's downloads and confirm the file is saved." : null;
+            if (!success) exportError = "Full export failed, was cancelled, or timed out. Please try again.";
+            return success;
+        }
+        catch (Exception)
+        {
+            if (!disposed && Id == unitId)
+            {
+                exportMessage = null;
+                exportError = "Full export could not be completed. Please try again.";
+            }
+            return false;
+        }
+        finally
+        {
+            activeDownload = null;
+            isExporting = exportingAll = false;
+            if (!disposed) StateHasChanged();
+            await DrainPendingRefreshAsync();
         }
     }
 
@@ -565,7 +796,7 @@ else
 
     private async Task DeleteMeasurementsAsync()
     {
-        if (!canDeleteMeasurements) return;
+        if (!canDeleteMeasurements || HistoryBusy) return;
         var unitId = Id;
         if (measurements.Count == 0)
         {
@@ -573,30 +804,30 @@ else
             return;
         }
 
-        var exportFirst = await JS.InvokeAsync<bool>(
-            "confirm",
-            "Would you like to export the displayed history (up to 100 measurements)? This is not a full backup of all stored measurements.");
-
-        if (disposed || Id != unitId) return;
-        if (exportFirst)
-        {
-            await ExportMeasurementsAsync();
-            if (disposed || Id != unitId || !string.IsNullOrEmpty(errorMessage)) return;
-        }
-
-        var confirmDelete = await JS.InvokeAsync<bool>(
-            "confirm",
-            "Are you sure you want to delete ALL stored measurement data for this unit, including any older measurements not displayed here?");
-
-        if (!confirmDelete || disposed || Id != unitId)
-            return;
-
         isDeleting = true;
         errorMessage = null;
 
         try
         {
+            var exportFirst = await JS.InvokeAsync<bool>(
+                "confirm",
+                "Would you like to export ALL stored measurements to CSV before deleting them?");
+            if (disposed || Id != unitId) return;
+            if (exportFirst)
+            {
+                if (!await ExportAllAsync() || disposed || Id != unitId) return;
+            }
+
+            var confirmDelete = await JS.InvokeAsync<bool>(
+                "confirm",
+                exportFirst
+                    ? "Confirm that the full CSV file has been saved successfully. Delete ALL stored measurements now? Measurements received after the export may not be in the file."
+                    : "Delete ALL stored measurement data for this unit without a new full backup, including older measurements not displayed here?");
+            if (!confirmDelete || disposed || Id != unitId) return;
+
             await ApiService.DeleteMeasurementsAsync(unitId);
+            if (disposed || Id != unitId) return;
+            history = new() { PageSize = history.PageSize };
             await RefreshUnitAsync(unitId);
         }
         catch (Exception ex)
@@ -608,6 +839,7 @@ else
         {
             isDeleting = false;
             if (!disposed) StateHasChanged();
+            await DrainPendingRefreshAsync();
         }
     }
 }

@@ -58,8 +58,44 @@ Never deploy this Compose file or broker configuration.
 | Api | Real HTTP endpoints with synthetic test authentication; four-role access, cross-dealer isolation, stale claims, safe assignments and inventory returns, salesperson creation, concurrent email checks, responsibility changes, account management validation and versioning, reciprocal admin deactivation, frontend DTO compatibility, scoped ownership display and legacy/conflicting links |
 | EndToEnd | Real Mosquitto, MQTT ingestion, PostgreSQL, JWT login, password change and temporary-password restrictions for all roles, account deactivation/reactivation, stale token rejection, ownership assignment/revocation, HTTP and version-scoped SignalR notifications |
 
+Measurement history regression checks cover the pagination index migration
+and rollback, bounded page sizes, exact totals, timestamp ties, traversal
+past 100 rows, empty/out-of-range pages, validation, role-specific telemetry
+and cross-tenant access, compatibility with the legacy history endpoint,
+pager rendering, live refresh selection and access failure handling, and
+single-call timestamp batching. With Node.js installed, also run the actual
+JavaScript formatting checks (including time zones and DST boundaries):
+
+```powershell
+node tests/Nimatic.Frontend.Checks/measurement-time-checks.cjs
+```
+
+CSV checks cover full history beyond 100 rows, exact ordering, UTF-8 BOM,
+selected time zone, Danish numbers, role-specific columns, header-only
+empty history, rejected cross-tenant access, and read-only behaviour. The
+frontend tests use a local HTTP server and a synthetic upstream to verify
+the native proxy response, single-use/cancelled tickets, cross-site and
+oversized requests, chunked forwarding and rejected upstream responses.
+
 The final browser interaction is a separate manual acceptance test. These
 checks do not prove the entire system is production-ready.
+
+## Optional 100,000-row performance benchmark
+
+With the same isolated test PostgreSQL and MQTT containers running (and
+no browser preview running), execute:
+
+```powershell
+$env:NIMATIC_TEST_DB_PASSWORD = Read-Host "Local test database password"
+dotnet run --project tests/Nimatic.EndToEnd.Checks --no-launch-profile -- --history-benchmark
+```
+
+It prints `HISTORY_BENCHMARK` median/min/max loopback HTTP timings and
+uncompressed response sizes, `HISTORY_PLAN` for a limited ordered index
+probe and `HISTORY_EXPORT` for full streamed CSV and proxy byte parity.
+It also cancels a download and checks history is preserved. No production
+data, endpoints, or broker are used; the unique test database is dropped.
+Timings are informational, not hardware-independent pass/fail thresholds.
 
 ## Manual browser acceptance (optional isolated preview)
 
@@ -72,7 +108,8 @@ dotnet run --project tests/Nimatic.EndToEnd.Checks --no-launch-profile -- --brow
 ```
 
 The `BROWSER_PREVIEW` JSON line provides the randomly allocated API URL,
-control directory, synthetic login credentials, and two inventory MACs. In a
+control directory, synthetic login credentials, and two inventory MACs.
+The primary `Mac` has 137 synthetic readings; the other unit has one. In a
 second terminal at the repository root, use the actual API URL printed above:
 
 ```powershell

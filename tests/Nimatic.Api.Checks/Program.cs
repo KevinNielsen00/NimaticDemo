@@ -190,6 +190,79 @@ try {
     Check("Legacy configuration unavailable without fabricated values",noState.FirmwareEpoch==null&&noState.ModeConfiguration==null&&noState.TimingConfiguration==null);
     var never=await Read<Frontend.Models.UnitDeviceStatusDto>(empty.Id,"device-status",customerA);
     Check("Never-seen unit returns null status dates",never.LastSeenAt==null&&never.ExpectedNextWakeAt==null);
+
+    // More than the legacy 100-row limit, including identical timestamps
+    // across pages. Distinct restart counts let us verify the exact order.
+    await using (var seedHistory = new AppDbContext(options))
+    {
+        seedHistory.Measurements.AddRange(Enumerable.Range(1, 136).Select(i => new Measurement
+        {
+            Id = Guid.Parse($"00000000-0000-0000-0000-{i:D12}"),
+            UnitId = old.Id, MeasuredAt = at.AddHours(-1), Depth = 33,
+            Restarts = 1000 + i, Battery = 3.4m, Temperature = 23.5m,
+            SignalQuality = 20, NetworkRegistrationSeconds = 12, RunMode = 1, NextSleepSeconds = 110
+        }));
+        await seedHistory.SaveChangesAsync();
+    }
+    var firstPage = await Read<Frontend.Models.MeasurementPageDto>(old.Id,"measurements/page",dealerA);
+    Check("History defaults to page 1 of 25 with exact metadata", firstPage is { Page: 1, PageSize: 25, TotalCount: 137, TotalPages: 6 } && firstPage.Items.Count == 25);
+    var expectedHistory = Enumerable.Range(1001,136).Reverse().Append(1).ToArray();
+    var collected = new List<int>();
+    for (var p = 1; p <= firstPage.TotalPages; p++)
+    {
+        var result = await Read<Backend.DTOs.Measurements.MeasurementPageDto>(old.Id,$"measurements/page?page={p}&pageSize=25",dealerA);
+        collected.AddRange(result.Items.Select(m => m.Restarts));
+        Check($"History page {p} has the expected metadata and size", result.Page == p && result.TotalCount == 137 && result.TotalPages == 6 && result.Items.Count == (p == 6 ? 12 : 25));
+    }
+    Check("All 137 historical rows are reachable in deterministic order without duplicates", collected.SequenceEqual(expectedHistory));
+    foreach (var size in new[] { 10, 50, 100 })
+    {
+        var result = await Read<Backend.DTOs.Measurements.MeasurementPageDto>(old.Id,$"measurements/page?pageSize={size}",admin);
+        Check($"Page size {size} limits returned rows", result.PageSize == size && result.Items.Count == size && result.TotalPages == (137 + size - 1) / size);
+    }
+    var pastEnd = await Read<Backend.DTOs.Measurements.MeasurementPageDto>(old.Id,"measurements/page?page=7",dealerA);
+    Check("Out-of-range history page returns empty items and real totals", pastEnd is { Page: 7, TotalCount: 137, TotalPages: 6 } && pastEnd.Items.Count == 0);
+    var emptyPage = await Read<Backend.DTOs.Measurements.MeasurementPageDto>(empty.Id,"measurements/page",customerA);
+    Check("Empty unit has zero totals and no measurement rows", emptyPage is { Page: 1, TotalCount: 0, TotalPages: 0 } && emptyPage.Items.Count == 0);
+    var customerPage = await Read<Backend.DTOs.Measurements.MeasurementPageDto>(old.Id,"measurements/page",customerA);
+    Check("Customer history redacts registration seconds only", customerPage.Items.All(m => m.NetworkRegistrationSeconds == null && m.SignalQuality == 20) && firstPage.Items.All(m => m.NetworkRegistrationSeconds == 12));
+    var sellerPage = await Read<Backend.DTOs.Measurements.MeasurementPageDto>(current.Id,"measurements/page",sellerA);
+    Check("Assigned salesperson can read paginated telemetry", sellerPage.TotalCount == 1 && sellerPage.Items.Single().NetworkRegistrationSeconds == 0);
+    var oldApi = await Read<List<Frontend.Models.MeasurementDto>>(old.Id,"measurements",dealerA);
+    var newest = await Read<Frontend.Models.MeasurementDto>(old.Id,"latest",dealerA);
+    Check("Legacy history contract unchanged and latest uses the same tie-breaker", oldApi.Count == 100 && oldApi.Select(m => m.Restarts).SequenceEqual(expectedHistory.Take(100)) && newest.Restarts == firstPage.Items[0].Restarts);
+    using (var csvResponse = await Get(old.Id,"measurements/export?timeZone=Europe%2FCopenhagen",dealerA))
+    {
+        var bytes = await csvResponse.Content.ReadAsByteArrayAsync();
+        var lines = System.Text.Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF').Split("\r\n",StringSplitOptions.RemoveEmptyEntries);
+        var cells = lines[1].Split(';');
+        Check("Full export is an uncached UTF-8 BOM CSV attachment",csvResponse.IsSuccessStatusCode && csvResponse.Content.Headers.ContentType?.MediaType == "text/csv" && csvResponse.Content.Headers.ContentDisposition?.DispositionType == "attachment" && csvResponse.Headers.CacheControl?.NoStore == true && bytes.Take(3).SequenceEqual(new byte[] { 0xEF, 0xBB, 0xBF }));
+        Check("Full export includes all 137 rows in deterministic order",lines.Length == 138 && lines.Skip(1).Select(line => int.Parse(line.Split(';')[2])).SequenceEqual(expectedHistory));
+        Check("Dealer CSV preserves decimals, selected timezone and technical fields",lines[0].EndsWith("Network Registration (s)") && cells.SequenceEqual(new[]{"65,9","33","1136","3,40","23,5","27-12-2026 10:00:00","20","1","110","12"}));
+    }
+    using (var csvResponse = await Get(old.Id,"measurements/export?timeZone=UTC",customerA))
+    {
+        var lines = (await csvResponse.Content.ReadAsStringAsync()).TrimStart('\uFEFF').Split("\r\n",StringSplitOptions.RemoveEmptyEntries);
+        Check("Customer CSV contains all rows with registration column omitted",csvResponse.IsSuccessStatusCode && lines.Length == 138 && !lines[0].Contains("Network Registration") && lines.All(line => line.Split(';').Length == 9) && lines[1].Split(';')[5] == "27-12-2026 09:00:00");
+    }
+    using (var response = await Get(current.Id,"measurements/export",sellerA))
+        Check("Assigned salesperson can export own unit",response.IsSuccessStatusCode && (await response.Content.ReadAsStringAsync()).Contains("Network Registration (s)"));
+    using (var response = await Get(empty.Id,"measurements/export",admin))
+        Check("Empty accessible unit exports header only",response.IsSuccessStatusCode && (await response.Content.ReadAsStringAsync()).Split("\r\n",StringSplitOptions.RemoveEmptyEntries).Length == 1);
+    await Status("CSV rejects unsupported timezone",old.Id,"measurements/export?timeZone=invalid",admin,HttpStatusCode.BadRequest);
+    await Status("CSV requires login",old.Id,"measurements/export",null,HttpStatusCode.Unauthorized);
+    await Status("CSV hides foreign customer unit",old.Id,"measurements/export",customerB,HttpStatusCode.NotFound);
+    await Status("CSV hides foreign dealer unit",old.Id,"measurements/export",dealerB,HttpStatusCode.NotFound);
+    await Status("CSV denies unassigned salesperson",old.Id,"measurements/export",sellerA,HttpStatusCode.NotFound);
+    await Status("CSV hides unknown unit",Guid.NewGuid(),"measurements/export",admin,HttpStatusCode.NotFound);
+    Check("CSV export does not modify measurement history",(await Read<Frontend.Models.MeasurementPageDto>(old.Id,"measurements/page",admin)).TotalCount == 137);
+    foreach (var invalid in new[] { "page=0", "page=-1", "page=abc", "pageSize=0", "pageSize=11", "pageSize=101", "page=2147483647" })
+        await Status($"Invalid pagination rejected ({invalid})",old.Id,"measurements/page?"+invalid,admin,HttpStatusCode.BadRequest);
+    await Status("Paginated history requires authentication",old.Id,"measurements/page",null,HttpStatusCode.Unauthorized);
+    await Status("Paginated history hides foreign dealer data",old.Id,"measurements/page",dealerB,HttpStatusCode.NotFound);
+    await Status("Paginated history hides foreign customer data",old.Id,"measurements/page",customerB,HttpStatusCode.NotFound);
+    await Status("Paginated history denies unassigned salesperson",old.Id,"measurements/page",sellerA,HttpStatusCode.NotFound);
+    await Status("Paginated history hides unknown unit",Guid.NewGuid(),"measurements/page",admin,HttpStatusCode.NotFound);
     await Status("Unauthenticated status rejected",current.Id,"device-status",null,HttpStatusCode.Unauthorized);
     await Status("Customer configuration forbidden",current.Id,"device-configuration",customerA,HttpStatusCode.Forbidden);
     await Status("Other customer's status hidden",current.Id,"device-status",customerB,HttpStatusCode.NotFound);

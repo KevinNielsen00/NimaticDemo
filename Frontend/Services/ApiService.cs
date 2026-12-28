@@ -46,6 +46,17 @@ public class ApiService
                ?? new List<MeasurementDto>();
     }
 
+    public async Task<MeasurementPageDto> GetMeasurementPageAsync(Guid unitId, int page = 1, int pageSize = 25)
+    {
+        return await _httpClient.GetFromJsonAsync<MeasurementPageDto>(
+            BackendBase + $"api/units/{unitId}/measurements/page?page={page}&pageSize={pageSize}")
+            ?? throw new InvalidOperationException("Measurement page response was empty.");
+    }
+
+    public async Task<MeasurementDto> GetLatestMeasurementAsync(Guid unitId) =>
+        await _httpClient.GetFromJsonAsync<MeasurementDto>(BackendBase + $"api/units/{unitId}/latest")
+        ?? throw new InvalidOperationException("Latest measurement response was empty.");
+
     public async Task<UnitDeviceStatusDto?> GetDeviceStatusAsync(Guid unitId)
     {
         return await _httpClient.GetFromJsonAsync<UnitDeviceStatusDto>(BackendBase + $"api/units/{unitId}/device-status");

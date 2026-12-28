@@ -29,6 +29,12 @@ builder.Services.AddScoped(sp =>
     });
 
 builder.Services.AddScoped<ApiService>();
+builder.Services.AddHttpClient(MeasurementDownloadService.ClientName, client =>
+{
+    client.BaseAddress = backendBaseUri;
+    client.Timeout = Timeout.InfiniteTimeSpan;
+}).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
+builder.Services.AddSingleton<MeasurementDownloadService>();
 builder.Services.AddScoped<JwtAuthenticationStateProvider>();
 builder.Services.AddScoped<AuthenticationStateProvider>(sp => sp.GetRequiredService<JwtAuthenticationStateProvider>());
 builder.Services.AddAuthorizationCore();
@@ -60,6 +66,7 @@ app.UseAuthentication();
 app.UseAuthorization();
 
 app.MapStaticAssets();
+app.MapPost("/downloads/measurements", (HttpContext context, MeasurementDownloadService downloads) => downloads.ServeAsync(context));
 app.MapRazorComponents<App>()
     .AddInteractiveServerRenderMode();
 

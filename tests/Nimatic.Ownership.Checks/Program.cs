@@ -98,7 +98,9 @@ await using (var db = new AppDbContext(options))
 {
     Check("Ownership migration applied",
         (await db.Database.GetAppliedMigrationsAsync()).Contains(ownershipMigration));
-    Check("Account lifecycle migration applied", (await db.Database.GetAppliedMigrationsAsync()).Last() == lifecycleMigration);
+    Check("Account lifecycle migration applied and schema current",
+        (await db.Database.GetAppliedMigrationsAsync()).Contains(lifecycleMigration) &&
+        !(await db.Database.GetPendingMigrationsAsync()).Any());
     var accounts = await db.Accounts.AsNoTracking().ToListAsync();
     Check("All existing accounts start active with token version one", accounts.Count == 6 && accounts.All(a => a.IsActive && a.TokenVersion == 1));
     Check("Legacy salesperson identity, password reset and organization preserved", accounts.Any(a => a.Id == legacySeller &&

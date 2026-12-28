@@ -1,0 +1,52 @@
+@if (ShowSummary || (ShowNavigation && History.TotalPages > 1))
+{
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 my-3" aria-label="Measurement pagination">
+    @if (ShowSummary)
+    {
+    <span class="small text-body-secondary" role="status">@MeasurementHistoryUi.RangeLabel(History)</span>
+    <div class="d-flex align-items-center gap-2">
+        <label class="small text-nowrap" for="measurement-page-size">Per page</label>
+        <select id="measurement-page-size" class="form-select form-select-sm w-auto" @bind:get="History.PageSize" @bind:set="ChangeSizeAsync" disabled="@Busy">
+            @foreach (var size in new[] { 10, 25, 50, 100 })
+            {
+                <option value="@size">@size</option>
+            }
+        </select>
+    </div>
+    }
+    @if (ShowNavigation && History.TotalPages > 1)
+    {
+        <nav class="w-100 d-flex justify-content-center" aria-label="Measurement history pages">
+            <div class="btn-group btn-group-sm flex-wrap" role="group">
+                <button class="btn btn-outline-secondary" type="button" title="First page" aria-label="First page" disabled="@(Busy || History.Page <= 1)" @onclick="() => PageChanged.InvokeAsync(1)">«</button>
+                <button class="btn btn-outline-secondary" type="button" aria-label="Previous page" disabled="@(Busy || History.Page <= 1)" @onclick="() => PageChanged.InvokeAsync(History.Page - 1)">‹</button>
+                @{ var previous = 0; }
+                @foreach (var number in MeasurementHistoryUi.VisiblePages(History))
+                {
+                    @if (previous > 0 && number - previous > 1)
+                    {
+                        <span class="btn btn-outline-secondary disabled" aria-hidden="true">…</span>
+                    }
+                    <button class="btn @(number == History.Page ? "btn-primary" : "btn-outline-secondary")" type="button" aria-label="Page @number" aria-current="@(number == History.Page ? "page" : null)" disabled="@(Busy || number == History.Page)" @onclick="() => PageChanged.InvokeAsync(number)">@number</button>
+                    previous = number;
+                }
+                <button class="btn btn-outline-secondary" type="button" aria-label="Next page" disabled="@(Busy || History.Page >= MeasurementHistoryUi.LastPage(History))" @onclick="() => PageChanged.InvokeAsync(History.Page + 1)">›</button>
+                <button class="btn btn-outline-secondary" type="button" title="Last page" aria-label="Last page" disabled="@(Busy || History.Page >= MeasurementHistoryUi.LastPage(History))" @onclick="() => PageChanged.InvokeAsync(MeasurementHistoryUi.LastPage(History))">»</button>
+            </div>
+        </nav>
+    }
+</div>
+}
+
+@code {
+    [Parameter, EditorRequired] public MeasurementPageDto History { get; set; } = new();
+    [Parameter] public bool Busy { get; set; }
+    [Parameter] public bool ShowSummary { get; set; } = true;
+    [Parameter] public bool ShowNavigation { get; set; } = true;
+    [Parameter] public EventCallback<int> PageChanged { get; set; }
+    [Parameter] public EventCallback<int> PageSizeChanged { get; set; }
+
+    private Task ChangeSizeAsync(int size) =>
+        MeasurementHistoryUi.IsPageSizeAllowed(size)
+            ? PageSizeChanged.InvokeAsync(size) : Task.CompletedTask;
+}

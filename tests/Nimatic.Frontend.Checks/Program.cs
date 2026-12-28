@@ -11,6 +11,7 @@ using System.Text.RegularExpressions;
 using System.Text.Json;
 using System.Security.Claims;
 using System.IdentityModel.Tokens.Jwt;
+using Microsoft.JSInterop;
 
 var services = new ServiceCollection().AddLogging().BuildServiceProvider();
 await using var renderer = new HtmlRenderer(services, services.GetRequiredService<ILoggerFactory>());
@@ -64,6 +65,123 @@ Check(owner?.DealerName=="Dealer A"&&owner.CustomerName=="Customer A"&&owner.Sal
 var dashboardUnits=await api.GetUnitsAsync();
 Check(dashboardUnits.Count==1&&dashboardUnits[0].DealerName=="Dealer A"&&dashboardUnits[0].SalespersonName=="Seller A"&&
     handler.LastUri?.AbsolutePath=="/api/units","dashboard API ownership names round-trip");
+var historyHandler = new HistoryMock();
+var historyApi = new ApiService(new HttpClient(historyHandler){BaseAddress = new Uri("http://127.0.0.1:55155/")});
+historyApi.SetToken("fixture-token");
+var historyPage = await historyApi.GetMeasurementPageAsync(id, 3, 25);
+Check(historyPage is { Page: 3, PageSize: 25, TotalCount: 137, TotalPages: 6 } && historyPage.Items.Count == 25 &&
+    historyHandler.Paths.Single() == $"/api/units/{id}/measurements/page?page=3&pageSize=25" && historyHandler.LastAuth == "Bearer fixture-token", "paginated API contract and authentication");
+var latestHistory = await historyApi.GetLatestMeasurementAsync(id);
+Check(latestHistory.Depth == 7 && historyPage.Items[0].Depth == 51 && historyHandler.Paths.Last().EndsWith("/latest"), "latest measurement API independent from selected page");
+Check(MeasurementHistoryUi.VisiblePages(historyPage).SequenceEqual(new[] { 1, 2, 3, 4, 6 }), "numbered navigation shows current neighbors and boundary pages");
+Check(MeasurementHistoryUi.IsPageSizeAllowed(10) && MeasurementHistoryUi.IsPageSizeAllowed(25) && MeasurementHistoryUi.IsPageSizeAllowed(50) && MeasurementHistoryUi.IsPageSizeAllowed(100) && !MeasurementHistoryUi.IsPageSizeAllowed(101), "page sizes match API limits");
+Task<string> RenderPager(MeasurementPageDto model, bool busy = false) => renderer.Dispatcher.InvokeAsync(async () =>
+    (await renderer.RenderComponentAsync<MeasurementHistoryPager>(ParameterView.FromDictionary(new Dictionary<string,object?> { ["History"] = model, ["Busy"] = busy }))).ToHtmlString());
+html = await RenderPager(historyPage);
+Check(System.Net.WebUtility.HtmlDecode(html).Contains("Showing 51–75 of 137 measurements") && html.Contains("aria-current=\"page\"") && html.Contains("aria-label=\"Next page\"") && html.Contains("value=\"100\""), "pager renders range, active page, navigation and size choices");
+html = await RenderPager(historyPage, true);
+Check(Regex.Matches(html, "<button[^>]*disabled").Count == 9 && Regex.IsMatch(html,"<select[^>]*disabled"), "pager disables all controls during requests");
+historyHandler.Paths.Clear();
+historyHandler.Total = 137;
+var lastHistory = await MeasurementHistoryUi.ReadPageAsync(historyApi,id,6,25);
+Check(lastHistory.Items.Count == 12 && MeasurementHistoryUi.RangeLabel(lastHistory).EndsWith("126–137 of 137 measurements") && historyHandler.Paths.Count == 1, "last page range matches actual rows");
+historyHandler.Total = 11;
+historyHandler.Paths.Clear();
+var clampedHistory = await MeasurementHistoryUi.ReadPageAsync(historyApi,id,6,25);
+Check(clampedHistory.Page == 1 && clampedHistory.Items.Count == 11 && historyHandler.Paths.Count == 2 && historyHandler.Paths.Last().EndsWith("page=1&pageSize=25"), "invalidated page after deletion returns to last available page");
+historyHandler.Total = 0;
+var clearedHistory = await MeasurementHistoryUi.ReadPageAsync(historyApi,id,3,25);
+html = await RenderPager(clearedHistory);
+Check(clearedHistory.TotalPages == 0 && clearedHistory.Page == 1 && clearedHistory.Items.Count == 0 && html.Contains("Showing 0 of 0 measurements") && !html.Contains("Next page"), "empty history has no navigation and zero total");
+historyHandler.Total = 137;
+historyHandler.Paths.Clear();
+var resizedHistory = await MeasurementHistoryUi.ReadPageAsync(historyApi,id,1,50);
+Check(resizedHistory.Page == 1 && resizedHistory.PageSize == 50 && resizedHistory.Items.Count == 50 && historyHandler.Paths.Single().EndsWith("page=1&pageSize=50"), "page size change fetches only requested first page");
+historyHandler.Paths.Clear();
+var firstLive = await MeasurementHistoryUi.ReadLiveAsync(historyApi,id,resizedHistory);
+Check(firstLive.Replacement is { Page: 1, PageSize: 50 } && firstLive.Latest?.Depth == 1 && !firstLive.HistoryPaused && historyHandler.Paths.Single().EndsWith("page=1&pageSize=50"), "live first page replaces only requested rows and reuses newest row");
+historyHandler.Total = 138;
+historyHandler.Paths.Clear();
+var olderLive = await MeasurementHistoryUi.ReadLiveAsync(historyApi,id,historyPage);
+Check(olderLive.Replacement is null && olderLive.Latest?.Depth == 7 && olderLive.HistoryPaused && historyPage.Page == 3 && historyPage.TotalCount == 137 && historyPage.Items[0].Depth == 51 && historyHandler.Paths.Single().EndsWith("/latest"), "live older page remains unchanged and fetches only latest measurement");
+historyHandler.LatestStatus = HttpStatusCode.NotFound;
+historyHandler.Total = 0;
+historyHandler.Paths.Clear();
+var deletedLive = await MeasurementHistoryUi.ReadLiveAsync(historyApi,id,historyPage);
+Check(deletedLive.Replacement is { Page: 1, TotalCount: 0 } && deletedLive.Latest is null && !deletedLive.HistoryPaused && historyHandler.Paths.Count == 2, "latest 404 checks scoped page before clearing deleted history");
+historyHandler.PageStatus = HttpStatusCode.NotFound;
+bool accessDenied = false;
+try { await MeasurementHistoryUi.ReadLiveAsync(historyApi,id,historyPage); }
+catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.NotFound) { accessDenied = true; }
+Check(accessDenied, "inaccessible unit remains an access failure instead of empty history");
+historyHandler.LatestStatus = HttpStatusCode.Unauthorized;
+historyHandler.Paths.Clear();
+accessDenied = false;
+try { await MeasurementHistoryUi.ReadLiveAsync(historyApi,id,historyPage); }
+catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized) { accessDenied = true; }
+Check(accessDenied && historyHandler.Paths.Count == 1, "revoked session is rejected without fallback request");
+var timeJs = new TimeFormatMock();
+var start = new DateTime(2026, 12, 27, 10, 0, 0, DateTimeKind.Utc);
+var dates = Enumerable.Range(0,100).Select(i => (DateTime?)start.AddMinutes(i)).Append(start).Append(null).ToArray();
+var formattedDates = await MeasurementTimeFormatter.FormatAsync(timeJs, dates);
+Check(timeJs.Calls == 1 && timeJs.LastDates.Length == 100 && formattedDates.Count == 100 && timeJs.LastDates[0].EndsWith("Z") && formattedDates[start] == "Formatted 0", "100 rows and duplicate/null timestamps use a single UTC batch interop call");
+var emptyDates = await MeasurementTimeFormatter.FormatAsync(timeJs, new DateTime?[] { null });
+Check(emptyDates.Count == 0 && timeJs.Calls == 1 && MeasurementTimeFormatter.Get(emptyDates,null) is null, "empty timestamps avoid unnecessary interop");
+Check(Nimatic.Shared.MeasurementCsv.TryTimeZone("Europe/Copenhagen",out var csvZone) && !Nimatic.Shared.MeasurementCsv.TryTimeZone("invalid",out _), "CSV time zone allowlist matches settings");
+var csvRow = Nimatic.Shared.MeasurementCsv.Row(65.9,33,1136,3.4m,23.5m,start.AddHours(-1),20,1,110,12,csvZone,true);
+Check(csvRow == "65,9;33;1136;3,40;23,5;27-12-2026 10:00:00;20;1;110;12", "current-page CSV format matches backend fixture and selected zone");
+Check(Nimatic.Shared.MeasurementCsv.Row(65.9,33,1,3.4m,23.5m,start,null,null,null,12,csvZone,false).Split(';').Length == 9 && !Nimatic.Shared.MeasurementCsv.Header(false).Contains("Network Registration"), "current-page customer export hides registration and supports null fields");
+var csvFactory = new CsvDownloadFactory();
+var downloads = new MeasurementDownloadService(csvFactory);
+var downloadBuilder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Testing", Args = [] });
+downloadBuilder.Configuration.Sources.Clear();
+downloadBuilder.Configuration.AddInMemoryCollection();
+downloadBuilder.Logging.ClearProviders();
+downloadBuilder.WebHost.UseUrls("http://127.0.0.1:0");
+await using (var downloadApp = downloadBuilder.Build())
+{
+    downloadApp.MapPost("/downloads/measurements", (HttpContext context) => downloads.ServeAsync(context));
+    await downloadApp.StartAsync();
+    using var browser = new HttpClient { BaseAddress = new Uri(downloadApp.Urls.Single()) };
+    async Task<HttpResponseMessage> PostTicket(string key, bool crossSite = false, bool chunked = false)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post,"/downloads/measurements") { Content = new FormUrlEncodedContent(new Dictionary<string,string> { ["ticket"] = key }) };
+        if (crossSite) request.Headers.Add("Sec-Fetch-Site","cross-site");
+        if (chunked) request.Headers.TransferEncodingChunked = true;
+        return await browser.SendAsync(request);
+    }
+    using var ticket = downloads.Create(id,"Europe/Copenhagen","fixture-download-token");
+    using (var response = await PostTicket(ticket.Key))
+        Check(response.IsSuccessStatusCode && await ticket.Completion && response.Content.Headers.ContentDisposition?.DispositionType == "attachment" && response.Headers.CacheControl?.NoStore == true && (await response.Content.ReadAsByteArrayAsync()).SequenceEqual(csvFactory.Bytes), "native download POST streams exact attachment bytes and signals completion");
+    Check(csvFactory.LastAuth == "Bearer fixture-download-token" && csvFactory.LastPath == $"/api/units/{id}/measurements/export?timeZone=Europe%2FCopenhagen" && !ticket.Key.Contains("fixture-download-token"), "download forwards JWT only in backend header with unit and timezone fixed by ticket");
+    using (var response = await PostTicket(ticket.Key)) Check(response.StatusCode == HttpStatusCode.NotFound && csvFactory.Calls == 1, "download ticket cannot be replayed");
+    using (var response = await PostTicket(new string('F',64))) Check(response.StatusCode == HttpStatusCode.NotFound, "unknown download tickets rejected");
+    using var chunkedTicket = downloads.Create(id,"UTC","fixture-token");
+    using (var response = await PostTicket(chunkedTicket.Key,chunked:true)) Check(response.IsSuccessStatusCode && await chunkedTicket.Completion, "download ticket works through chunked request forwarding");
+    using (var response = await PostTicket(new string('A',200))) Check(response.StatusCode == HttpStatusCode.BadRequest, "oversized download body rejected");
+    using var crossTicket = downloads.Create(id,"UTC","fixture-token");
+    using (var response = await PostTicket(crossTicket.Key,true)) Check(response.StatusCode == HttpStatusCode.BadRequest, "cross-site download request rejected");
+    using var revoked = downloads.Create(id,"UTC","fixture-revoked-token");
+    csvFactory.Status = HttpStatusCode.Unauthorized;
+    using (var response = await PostTicket(revoked.Key)) Check(response.StatusCode == HttpStatusCode.Unauthorized && !await revoked.Completion, "backend access denial reports failed download and no success");
+    csvFactory.Status = HttpStatusCode.OK;
+    csvFactory.MediaType = "text/html";
+    using var malformed = downloads.Create(id,"UTC","fixture-token");
+    using (var response = await PostTicket(malformed.Key)) Check(response.StatusCode == HttpStatusCode.BadGateway && !await malformed.Completion, "unexpected backend response is not downloaded as CSV");
+    csvFactory.MediaType = "text/csv";
+    csvFactory.BreakStream = true;
+    using var interrupted = downloads.Create(id,"UTC","fixture-token");
+    var failedTransfer = false;
+    try { using var response = await PostTicket(interrupted.Key); failedTransfer = !response.IsSuccessStatusCode; }
+    catch (HttpRequestException) { failedTransfer = true; }
+    catch (IOException) { failedTransfer = true; }
+    Check(failedTransfer && !await interrupted.Completion.WaitAsync(TimeSpan.FromSeconds(5)), "interrupted upstream CSV cannot report successful export before deletion");
+    csvFactory.BreakStream = false;
+    using var canceled = downloads.Create(id,"UTC","fixture-token");
+    canceled.Dispose();
+    using (var response = await PostTicket(canceled.Key)) Check(response.StatusCode == HttpStatusCode.NotFound && !await canceled.Completion, "disposed ticket cannot be used and signals failed download");
+    await downloadApp.StopAsync();
+}
 Task<string> RenderCard(UnitDto unit, MeasurementDto? latest=null) => renderer.Dispatcher.InvokeAsync(async () =>
     (await renderer.RenderComponentAsync<DashboardUnitCard>(ParameterView.FromDictionary(new Dictionary<string,object?>
     { ["Unit"]=unit, ["Latest"]=latest }))).ToHtmlString());
@@ -223,6 +341,96 @@ string Token(string role, bool pending) => new JwtSecurityTokenHandler().WriteTo
 Check(OwnershipUi.Role(Token("Salesperson",true)) == "Salesperson" && OwnershipUi.StartPage(Token("Salesperson",true)) == "/change-password", "pending salesperson login always routes to password change");
 Check(OwnershipUi.StartPage(Token("Salesperson",false)) == "/dashboard" && !OwnershipUi.CanDeleteMeasurements("Salesperson") && OwnershipUi.CanDeleteMeasurements("Admin"), "normal seller login permits dashboard but not history deletion control");
 Console.WriteLine($"Passed {passed}/{passed} checks");
+class HistoryMock : HttpMessageHandler
+{
+    public int Total = 137;
+    public HttpStatusCode LatestStatus = HttpStatusCode.OK, PageStatus = HttpStatusCode.OK;
+    public List<string> Paths = [];
+    public string? LastAuth;
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
+    {
+        var uri = req.RequestUri!;
+        Paths.Add(uri.PathAndQuery);
+        LastAuth = req.Headers.Authorization?.ToString();
+        object body;
+        if (uri.AbsolutePath.EndsWith("/latest"))
+        {
+            if (LatestStatus != HttpStatusCode.OK) return Task.FromResult(new HttpResponseMessage(LatestStatus));
+            body = new MeasurementDto { Depth = 7 };
+        }
+        else if (uri.AbsolutePath.EndsWith("/measurements/page"))
+        {
+            if (PageStatus != HttpStatusCode.OK) return Task.FromResult(new HttpResponseMessage(PageStatus));
+            var query = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(uri.Query);
+            var page = int.Parse(query["page"].ToString());
+            var size = int.Parse(query["pageSize"].ToString());
+            var offset = (page - 1) * size;
+            body = new MeasurementPageDto { Page = page, PageSize = size, TotalCount = Total,
+                TotalPages = (Total + size - 1) / size, Items = Enumerable.Range(offset + 1, Math.Clamp(Total - offset, 0, size)).Select(n => new MeasurementDto { Depth = n }).ToList() };
+        }
+        else throw new Exception("Unexpected history call: " + uri);
+        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(body, new JsonSerializerOptions(JsonSerializerDefaults.Web)), Encoding.UTF8, "application/json") });
+    }
+}
+class TimeFormatMock : IJSRuntime
+{
+    public int Calls;
+    public string[] LastDates = [];
+    public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args) => InvokeAsync<TValue>(identifier, CancellationToken.None, args);
+    public ValueTask<TValue> InvokeAsync<TValue>(string identifier, CancellationToken ct, object?[]? args)
+    {
+        if (identifier != "timeZoneManager.formatDateTimes" || args is not { Length: 1 } || args[0] is not string[] values)
+            throw new InvalidOperationException("Expected exactly one timestamp array per call.");
+        Calls++;
+        LastDates = values;
+        return ValueTask.FromResult((TValue)(object)values.Select((_, i) => $"Formatted {i}").ToArray());
+    }
+}
+class CsvDownloadFactory : IHttpClientFactory
+{
+    public byte[] Bytes = Encoding.UTF8.GetBytes("\uFEFFheader\r\n" + new string('x', 160000));
+    public HttpStatusCode Status = HttpStatusCode.OK;
+    public string MediaType = "text/csv";
+    public bool BreakStream;
+    public int Calls;
+    public string? LastAuth, LastPath;
+    public HttpClient CreateClient(string name) => new(new Handler(this)) { BaseAddress = new Uri("http://127.0.0.1:1/") };
+    private sealed class Handler(CsvDownloadFactory fixture) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
+        {
+            fixture.Calls++;
+            fixture.LastAuth = req.Headers.Authorization?.ToString();
+            fixture.LastPath = req.RequestUri?.PathAndQuery;
+            var response = new HttpResponseMessage(fixture.Status) { Content = new StreamContent(fixture.BreakStream ? new InterruptedCsvStream() : new MemoryStream(fixture.Bytes)) };
+            response.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(fixture.MediaType);
+            response.Content.Headers.ContentDisposition = new System.Net.Http.Headers.ContentDispositionHeaderValue("attachment") { FileName = "fixture.csv" };
+            return Task.FromResult(response);
+        }
+    }
+    private sealed class InterruptedCsvStream : Stream
+    {
+        private bool sent;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (sent) throw new IOException("Synthetic interrupted attachment stream");
+            sent = true;
+            var size = Math.Min(32768,buffer.Length);
+            buffer.Span[..size].Fill((byte)'x');
+            return ValueTask.FromResult(size);
+        }
+        public override void Flush() => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+}
 class Mock : HttpMessageHandler {
  public Uri? LastUri; public string? LastAuth;
  protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage req,CancellationToken ct){

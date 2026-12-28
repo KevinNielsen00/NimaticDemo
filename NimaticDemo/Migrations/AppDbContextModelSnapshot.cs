@@ -149,7 +149,8 @@ namespace Backend.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("UnitId", "MeasuredAt");
+                    b.HasIndex("UnitId", "MeasuredAt", "Id")
+                        .IsDescending(false, true, true);
 
                     b.ToTable("Measurements");
                 });
