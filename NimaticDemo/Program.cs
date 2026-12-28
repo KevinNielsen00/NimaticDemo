@@ -127,6 +127,6 @@ app.UseAuthentication();
 app.UseAuthorization();
 
 app.MapControllers();
-app.MapHub<MeasurementHub>("/measurementHub");
+app.MapHub<MeasurementHub>("/measurementHub", options => options.CloseOnAuthenticationExpiration = true);
 
 app.Run();

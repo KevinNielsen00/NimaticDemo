@@ -1,0 +1,12 @@
+{
+  "profiles": {
+    "Nimatic.Ownership.Checks": {
+      "commandName": "Project",
+      "launchBrowser": true,
+      "environmentVariables": {
+        "ASPNETCORE_ENVIRONMENT": "Development"
+      },
+      "applicationUrl": "https://localhost:51383;http://localhost:51384"
+    }
+  }
+}

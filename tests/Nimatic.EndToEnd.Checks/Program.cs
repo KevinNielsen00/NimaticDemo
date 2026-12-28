@@ -72,7 +72,7 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJw
 });
 builder.Services.AddAuthorization();
 await using var app=builder.Build();
-app.UseAuthentication();app.UseAuthorization();app.MapControllers();app.MapHub<MeasurementHub>("/measurementHub");
+app.UseAuthentication();app.UseAuthorization();app.MapControllers();app.MapHub<MeasurementHub>("/measurementHub",o=>o.CloseOnAuthenticationExpiration=true);
 var idSuffix=Guid.NewGuid().ToString("N")[..8];
 Account NewAccount(string prefix,AccountRole role,Guid? dealer=null,Guid? customer=null)=>new(){Id=Guid.NewGuid(),Name="E2E "+prefix,Email=$"e2e-{prefix}-{idSuffix}@example.invalid",PasswordHash=BCrypt.Net.BCrypt.HashPassword(pass),Role=role,DealerId=dealer,CustomerId=customer};
 var dealer=new Dealer{Name="E2E dealer "+idSuffix};var customer=new Customer{Name="E2E customer "+idSuffix,DealerId=dealer.Id};
@@ -80,21 +80,63 @@ var admin=NewAccount("admin",AccountRole.Admin);admin.Id=adminId;
 var dealerAccount=NewAccount("dealer",AccountRole.Dealer,dealer.Id);
 var customerAccount=NewAccount("customer",AccountRole.Customer,customer:customer.Id);
 var outsider=NewAccount("outsider",AccountRole.Customer);
+var secondCustomer=new Customer{Name="E2E second customer "+idSuffix,DealerId=dealer.Id};
+var secondCustomerAccount=NewAccount("second-customer",AccountRole.Customer,customer:secondCustomer.Id);
 using(var scope=app.Services.CreateScope())
 {
     var db=scope.ServiceProvider.GetRequiredService<AppDbContext>();
     await db.Database.MigrateAsync();
-    db.Dealers.Add(dealer); db.Customers.Add(customer);db.Accounts.AddRange(admin,dealerAccount,customerAccount,outsider);
+    db.Dealers.Add(dealer); db.Customers.AddRange(customer,secondCustomer);db.Accounts.AddRange(admin,dealerAccount,customerAccount,outsider,secondCustomerAccount);
     await db.SaveChangesAsync();
 }
 await publisher.ConnectAsync(mqttOptions);
 await app.StartAsync();
 var apiUrl=app.Urls.Single();
-using var http=new HttpClient{BaseAddress=new Uri(apiUrl)};
-async Task<HttpClient> Login(Account a)
+// Interactive acceptance uses the same isolated database and loopback broker.
+// The control directory contains only synthetic fixture information and a stop signal.
+if (args.Contains("--browser-preview"))
 {
-    var r=await http.PostAsJsonAsync("/api/auth/login",new { email=a.Email,password=pass});r.EnsureSuccessStatusCode();
+    var control = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "nimatic-browser-" + Guid.NewGuid().ToString("N")));
+    var otherMac = "02" + Guid.NewGuid().ToString("N")[..10].ToUpperInvariant();
+    await Send("IOT/"+mac, Full(mac,42,25));
+    await Send("IOT/"+otherMac, Full(otherMac,30,17));
+    Guid[] fixtureUnits = [];
+    for (var attempt=0;attempt<80;attempt++)
+    {
+        using var scope=app.Services.CreateScope();
+        var db=scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        fixtureUnits=await db.Units.Where(u=>u.MacAddress==mac || u.MacAddress==otherMac).Select(u=>u.Id).ToArrayAsync();
+        if(fixtureUnits.Length==2) break;
+        await Task.Delay(250);
+    }
+    if(fixtureUnits.Length!=2) throw new Exception("Preview MQTT fixture did not arrive");
+    Console.WriteLine("BROWSER_PREVIEW "+JsonSerializer.Serialize(new{ Api=apiUrl, Control=control.FullName, Password=pass,
+        Admin=admin.Email, Dealer=dealerAccount.Email, Customer=customerAccount.Email, SecondCustomer=secondCustomerAccount.Email, Outsider=outsider.Email,
+        DealerName=dealer.Name, CustomerName=customer.Name, SecondCustomerName=secondCustomer.Name, Mac=mac, OtherMac=otherMac }));
+    try
+    {
+        var end=DateTime.UtcNow.AddMinutes(25);
+        while(DateTime.UtcNow<end && !File.Exists(Path.Combine(control.FullName,"stop")))
+        {
+            var trigger=Path.Combine(control.FullName,"publish");
+            if(File.Exists(trigger))
+            {
+                File.Delete(trigger); await Send("IOT/"+mac,Full(mac,77,5));
+                Console.WriteLine("Published browser fixture measurement");
+            }
+            await Task.Delay(250);
+        }
+    }
+    finally { await app.StopAsync(); }
+    return;
+}
+using var http=new HttpClient{BaseAddress=new Uri(apiUrl)};
+async Task<HttpClient> Login(Account a, string? password=null, bool? mustChange=null)
+{
+    var r=await http.PostAsJsonAsync("/api/auth/login",new { email=a.Email,password=password??pass});r.EnsureSuccessStatusCode();
     var data=await r.Content.ReadFromJsonAsync<JsonElement>();
+    if(mustChange.HasValue && data.GetProperty("mustChangePassword").GetBoolean()!=mustChange.Value)
+        throw new Exception("Unexpected password reset flag for "+a.Email);
     var token=data.GetProperty("token").GetString()!;
     return new HttpClient{BaseAddress=new Uri(apiUrl),DefaultRequestHeaders={Authorization=new AuthenticationHeaderValue("Bearer",token)}};
 }
@@ -102,6 +144,29 @@ using var adminHttp=await Login(admin);using var dealerHttp=await Login(dealerAc
 int passed=0;
 void Check(bool ok,string name){if(!ok)throw new Exception("FAIL: "+name);Console.WriteLine("PASS: "+name);passed++;}
 Check(true,"real login for all four roles/fixtures");
+async Task<(HubConnection Connection, Channel<Guid> Events)> Listen(HttpClient client)
+{
+    var connection=new HubConnectionBuilder().WithUrl(apiUrl+"/measurementHub",o=>o.AccessTokenProvider=()=>Task.FromResult(client.DefaultRequestHeaders.Authorization?.Parameter)).Build();
+    var received=Channel.CreateUnbounded<Guid>();
+    connection.On<Guid>("MeasurementUpdated",id=>received.Writer.TryWrite(id));
+    await connection.StartAsync();
+    return (connection,received);
+}
+async Task<Guid> ReadEvent(Channel<Guid> received)
+{
+    using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    return await received.Reader.ReadAsync(timeout.Token);
+}
+await using(var anonymousHub=new HubConnectionBuilder().WithUrl(apiUrl+"/measurementHub").Build())
+{
+    var denied=false;
+    try { await anonymousHub.StartAsync(); }
+    catch(HttpRequestException ex) when(ex.StatusCode==HttpStatusCode.Unauthorized) { denied=true; }
+    Check(denied,"anonymous SignalR negotiation denied");
+}
+var dealerLive=await Listen(dealerHttp); await using var dealerConnection=dealerLive.Connection;
+var customerLive=await Listen(customerHttp); await using var customerConnection=customerLive.Connection;
+var outsiderLive=await Listen(outsiderHttp); await using var outsiderConnection=outsiderLive.Connection;
 await using var hub=new HubConnectionBuilder().WithUrl(apiUrl+"/measurementHub",o=>o.AccessTokenProvider=()=>Task.FromResult(adminHttp.DefaultRequestHeaders.Authorization?.Parameter)).Build();
 var events=Channel.CreateUnbounded<Guid>();
 hub.On<Guid>("MeasurementUpdated",id=>events.Writer.TryWrite(id));
@@ -116,18 +181,51 @@ async Task<T> Get<T>(HttpClient client,string path)=>await client.GetFromJsonAsy
 
 await Send("IOT", "{\"D\":"+mac+",\"L\":42,\"C\":1,\"P\":3.7,\"T\":20}");
 var unitId=await Event();
+await Task.Delay(350);
+Check(!dealerLive.Events.Reader.TryRead(out _)&&!customerLive.Events.Reader.TryRead(out _)&&!outsiderLive.Events.Reader.TryRead(out _),"inventory SignalR event withheld from non-admin accounts");
 using(var scope=app.Services.CreateScope())
 {
     var db=scope.ServiceProvider.GetRequiredService<AppDbContext>();var unit=await db.Units.SingleAsync(u=>u.Id==unitId);
     Check(unit.MacAddress==mac&&unit.AccountId==adminId,"legacy MQTT auto-created unit for configured admin");
     var m=await db.Measurements.SingleAsync(m=>m.UnitId==unitId);
     Check(m.Depth==42&&m.SignalQuality==null&&m.RunMode==null,"legacy measurement stored with nullable telemetry");
-    unit.AccountId=customerAccount.Id;unit.CustomerId=customer.Id;unit.UnitName="E2E test "+idSuffix;await db.SaveChangesAsync();
 }
+var ownerPath=$"/api/units/{unitId}";
+Check((await Get<UnitDto>(adminHttp,ownerPath)) is { OwnershipStatus:"InInventory", DealerName:null, CustomerName:null, SalespersonName:null },
+    "MQTT auto-created device appears as Nimatic inventory");
+Check((await adminHttp.PostAsJsonAsync("/api/admin/units/assign",new{MacAddress=mac,AccountId=dealerAccount.Id})).IsSuccessStatusCode,"Admin allocates MQTT-created inventory to dealer via JWT/API");
+var dealerOwned=await Get<UnitDto>(dealerHttp,ownerPath);
+Check(dealerOwned.DealerName==dealer.Name&&dealerOwned.OwnershipStatus=="DealerStock"&&dealerOwned.CustomerName==null,"MQTT-created unit returns dealer ownership via real JWT");
+Check((await dealerHttp.PostAsJsonAsync("/api/dealer/units/assign",new{MacAddress=mac,AccountId=customerAccount.Id,UnitName="E2E test "+idSuffix})).IsSuccessStatusCode,"Dealer assigns MQTT-created unit to customer via JWT/API");
 var path=$"/api/units/{unitId}";
+var sellerEmail=$"e2e-seller-{idSuffix}@example.invalid";
+using var sellerCreated=await dealerHttp.PostAsJsonAsync("/api/dealer/salespersons",new{Name="E2E seller",Email=sellerEmail,TempPassword=pass});
+Check(sellerCreated.StatusCode==HttpStatusCode.Created,"Dealer creates salesperson using actual JWT");
+var sellerJson=await sellerCreated.Content.ReadFromJsonAsync<JsonElement>();
+var seller=new Account{Id=sellerJson.GetProperty("id").GetGuid(),Email=sellerEmail};
+using var sellerTempHttp=await Login(seller,mustChange:true);
+Check((await dealerHttp.PutAsJsonAsync($"/api/dealer/units/{unitId}/salesperson",new{SalespersonAccountId=seller.Id})).StatusCode==HttpStatusCode.NoContent,"Dealer assigns salesperson responsibility using actual JWT");
+Check((await sellerTempHttp.GetAsync(path+"/device-status")).StatusCode==HttpStatusCode.Unauthorized,"New seller must change temporary password before unit access");
+var changedPassword="Changed!"+Guid.NewGuid().ToString("N");
+Check((await sellerTempHttp.PutAsJsonAsync("/api/auth/change-password",new{NewPassword=changedPassword})).StatusCode==HttpStatusCode.NoContent,"Seller changes temporary password through auth API");
+Check((await sellerTempHttp.GetAsync(path+"/device-status")).StatusCode==HttpStatusCode.Unauthorized,"Temporary-login token remains restricted after password change");
+using var sellerHttp=await Login(seller,changedPassword,mustChange:false);
+var sellerLive=await Listen(sellerHttp); await using var sellerConnection=sellerLive.Connection;
+Check((await sellerHttp.GetAsync(path+"/device-status")).IsSuccessStatusCode,"Seller accesses assigned MQTT device with real JWT after password change");
+var sellerDashboard=await Get<List<UnitDto>>(sellerHttp,"/api/units");
+Check(sellerDashboard.Count==1&&sellerDashboard[0].Id==unitId&&sellerDashboard[0].DealerName==dealer.Name&&
+    sellerDashboard[0].CustomerName==customer.Name&&sellerDashboard[0].SalespersonName=="E2E seller","Seller dashboard includes all verified ownership names via real JWT");
+Check((await sellerHttp.PostAsJsonAsync("/api/salesperson/units/assign",new{MacAddress=mac,AccountId=secondCustomerAccount.Id})).IsSuccessStatusCode,"Responsible seller assigns unit to another customer in own dealer");
+Check((await Get<UnitDto>(sellerHttp,ownerPath)).CustomerName==secondCustomer.Name,"Seller receives updated customer name after assignment");
+Check((await customerHttp.GetAsync(path+"/device-status")).StatusCode==HttpStatusCode.NotFound,"Original customer loses access after seller assignment");
+Check((await sellerHttp.PostAsJsonAsync("/api/salesperson/units/assign",new{MacAddress=mac,AccountId=customerAccount.Id})).IsSuccessStatusCode,"Seller reassigns unit to original customer without losing responsibility");
 var raw=Full(mac,65,25);
+await Task.Delay(350);
 await Send("IOT/"+mac,raw);
 Check(await Event()==unitId,"SignalR actual update after full R8.1.9 MQTT message");
+Check(await ReadEvent(dealerLive.Events)==unitId&&await ReadEvent(customerLive.Events)==unitId&&await ReadEvent(sellerLive.Events)==unitId,"assigned dealer, customer and seller receive actual SignalR update");
+await Task.Delay(350);
+Check(!outsiderLive.Events.Reader.TryRead(out _),"unassigned account receives no SignalR unit ID");
 var latest=await Get<MeasurementDto>(adminHttp,path+"/latest");
 Check(latest.Depth==65&&latest.SignalQuality==25&&latest.NetworkRegistrationSeconds==17&&latest.RunMode==1&&latest.NextSleepSeconds==120,"latest endpoint new telemetry");
 var state=await Get<UnitDeviceStatusDto>(customerHttp,path+"/device-status");
@@ -136,6 +234,8 @@ var cfg=await Get<UnitDeviceConfigurationDto>(adminHttp,path+"/device-configurat
 Check(cfg.FirmwareEpoch==819&&cfg.ModeConfiguration?.DistanceDeltaMm==25&&cfg.ModeConfiguration?.TemperatureDeltaC==2.5m&&cfg.TimingConfiguration?.NormalSleepSeconds==86400&&cfg.TimingConfiguration?.CurrentSleepSeconds==120,"admin receives mapped M/TS fields");
 var dealerCfg=await Get<UnitDeviceConfigurationDto>(dealerHttp,path+"/device-configuration");
 Check(dealerCfg.FirmwareEpoch==819,"assigned dealer gets configuration");
+var sellerCfg=await Get<UnitDeviceConfigurationDto>(sellerHttp,path+"/device-configuration");
+Check(sellerCfg.FirmwareEpoch==819,"assigned salesperson gets updated device configuration");
 Check((await customerHttp.GetAsync(path+"/device-configuration")).StatusCode==HttpStatusCode.Forbidden,"customer denied technical configuration");
 Check((await outsiderHttp.GetAsync(path+"/device-status")).StatusCode==HttpStatusCode.NotFound,"unassigned customer denied device status");
 Check((await http.GetAsync(path+"/device-status")).StatusCode==HttpStatusCode.Unauthorized,"anonymous denied status");
@@ -150,6 +250,7 @@ await Send("IOT/"+mac,"{not-json}");
 await Send("IOT/FFFFFFFFFFFF",Full(mac,66,25));
 await Send("IOT/"+mac,JsonSerializer.Serialize(new{D=mac,L=50,C=3,P=3.6m,T=18}));
 Check(await Event()==unitId,"valid legacy-after-new received");
+Check(await ReadEvent(dealerLive.Events)==unitId&&await ReadEvent(customerLive.Events)==unitId&&await ReadEvent(sellerLive.Events)==unitId,"scoped live notifications continue for legacy messages");
 var history=await Get<List<MeasurementDto>>(customerHttp,path+"/measurements");
 Check(history.Count==3&&history[0].Depth==50&&history[0].SignalQuality==null,"invalid payloads rejected and prior history preserved");
 var previous=await Get<UnitDeviceConfigurationDto>(adminHttp,path+"/device-configuration");
@@ -158,9 +259,19 @@ var noWake=await Get<UnitDeviceStatusDto>(customerHttp,path+"/device-status");
 Check(noWake.NextSleepSeconds==null&&noWake.ExpectedNextWakeAt==null,"legacy message does not claim a future wake");
 await Send("IOT/"+mac,Full(mac,65,25));
 Check(await Event()==unitId,"new telemetry resumes after legacy");
+Check(await ReadEvent(dealerLive.Events)==unitId&&await ReadEvent(customerLive.Events)==unitId&&await ReadEvent(sellerLive.Events)==unitId,"assigned connections remain live");
 var finalHistory=await Get<List<MeasurementDto>>(adminHttp,path+"/measurements");
 Check(finalHistory.Count==4&&finalHistory[0].SignalQuality==25,"history contains all valid MQTT messages");
+Check((await dealerHttp.PutAsJsonAsync($"/api/dealer/units/{unitId}/salesperson",new{SalespersonAccountId=(Guid?)null})).StatusCode==HttpStatusCode.NoContent,"Dealer removes seller responsibility via real JWT");
+Check((await sellerHttp.GetAsync(path+"/measurements")).StatusCode==HttpStatusCode.NotFound,"Existing seller JWT no longer permits unit access");
+Check((await customerHttp.GetAsync(path+"/measurements")).IsSuccessStatusCode,"Customer retains access and history after seller responsibility removal");
+var finalOwner=await Get<UnitDto>(customerHttp,ownerPath);
+Check(finalOwner.CustomerName==customer.Name&&finalOwner.DealerName==dealer.Name&&finalOwner.SalespersonName==null&&
+    finalOwner.OwnershipStatus=="CustomerAssigned","Customer sees ownership without removed salesperson");
+await Send("IOT/"+mac,Full(mac,77,5));
+Check(await Event()==unitId&&await ReadEvent(dealerLive.Events)==unitId&&await ReadEvent(customerLive.Events)==unitId,"remaining authorized accounts still receive measurements after revocation");
+await Task.Delay(350);
+Check(!sellerLive.Events.Reader.TryRead(out _)&&!outsiderLive.Events.Reader.TryRead(out _),"already-connected removed seller and outsider receive no new unit ID");
 Console.WriteLine($"End-to-end checks passed: {passed}");
 await hub.StopAsync();
 await app.StopAsync();
-

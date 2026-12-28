@@ -37,6 +37,9 @@ public class ApiService
                ?? new List<UnitDto>();
     }
 
+    public async Task<UnitDto?> GetUnitAsync(Guid unitId) =>
+        await _httpClient.GetFromJsonAsync<UnitDto>(BackendBase + $"api/units/{unitId}");
+
     public async Task<List<MeasurementDto>> GetMeasurementsAsync(Guid unitId)
     {
         return await _httpClient.GetFromJsonAsync<List<MeasurementDto>>(BackendBase + $"api/units/{unitId}/measurements")
@@ -136,11 +139,41 @@ public class ApiService
     public async Task<UnitDto?> AssignUnitAsync(AssignUnitDto dto, bool asDealer = false)
     {
         var url = asDealer ? BackendBase + "api/dealer/units/assign" : BackendBase + "api/admin/units/assign";
-        var resp = await _httpClient.PostAsJsonAsync(url, dto);
-        var content = await resp.Content.ReadAsStringAsync();
-        if (!resp.IsSuccessStatusCode)
-            throw new HttpRequestException($"POST {url} failed: {(int)resp.StatusCode} {resp.ReasonPhrase}: {content}");
+        using var resp = await _httpClient.PostAsJsonAsync(url, dto);
+        resp.EnsureSuccessStatusCode();
         return await resp.Content.ReadFromJsonAsync<UnitDto>();
+    }
+
+    public async Task<List<SalespersonDto>> GetSalespersonsAsync() =>
+        await _httpClient.GetFromJsonAsync<List<SalespersonDto>>(BackendBase + "api/dealer/salespersons") ?? [];
+
+    public async Task<AccountCreatedResponse?> CreateSalespersonAsync(CreateSalespersonDto dto)
+    {
+        using var response = await _httpClient.PostAsJsonAsync(BackendBase + "api/dealer/salespersons", dto);
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadFromJsonAsync<AccountCreatedResponse>();
+    }
+
+    public async Task SetUnitSalespersonAsync(Guid unitId, Guid? salespersonAccountId)
+    {
+        using var response = await _httpClient.PutAsJsonAsync(BackendBase + $"api/dealer/units/{unitId}/salesperson", new { SalespersonAccountId = salespersonAccountId });
+        response.EnsureSuccessStatusCode();
+    }
+
+    public async Task<List<CustomerAccountOption>> GetSalespersonCustomerAccountsAsync() =>
+        await _httpClient.GetFromJsonAsync<List<CustomerAccountOption>>(BackendBase + "api/salesperson/customer-accounts") ?? [];
+
+    public async Task<UnitDto?> AssignUnitAsSalespersonAsync(AssignUnitDto dto)
+    {
+        using var response = await _httpClient.PostAsJsonAsync(BackendBase + "api/salesperson/units/assign", dto);
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadFromJsonAsync<UnitDto>();
+    }
+
+    public async Task UpdateUnitDetailsAsync(Guid unitId, UpdateUnitDetailsDto dto)
+    {
+        using var response = await _httpClient.PatchAsJsonAsync(BackendBase + $"api/units/{unitId}/details", dto);
+        response.EnsureSuccessStatusCode();
     }
 
     public async Task<List<UnitDto>> GetUnitsForAccountAsync(Guid accountId)

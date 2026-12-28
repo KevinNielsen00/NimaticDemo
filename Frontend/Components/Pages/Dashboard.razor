@@ -1,13 +1,23 @@
-﻿@using Microsoft.AspNetCore.SignalR.Client
+@using Microsoft.AspNetCore.SignalR.Client
 @page "/dashboard"
 @rendermode @(new InteractiveServerRenderMode(prerender: false))
 @implements IAsyncDisposable
 @inject Frontend.Services.AuthService AuthService
-@inject AuthenticationStateProvider AuthStateProvider
 @inject NavigationManager Navigation
 @inject Frontend.Services.ApiService ApiService
 
-<h3>Dashboard</h3>
+<div class="d-flex align-items-center justify-content-between gap-2 mb-3">
+    <h3 class="mb-0">Dashboard</h3>
+    @if (hasToken)
+    {
+        <button class="btn btn-outline-secondary btn-sm" @onclick="LoadDashboardData" disabled="@(isLoading || isRefreshing)">Refresh</button>
+    }
+</div>
+
+@if (!string.IsNullOrWhiteSpace(loadError))
+{
+    <div class="alert alert-warning" role="status">@loadError</div>
+}
 
 @if (!hasToken)
 {
@@ -26,150 +36,192 @@ else
     <div class="row">
         @foreach (var unit in units)
         {
-            var latest = latestMeasurements.GetValueOrDefault(unit.Id);
-            <div class="col-md-4 mb-3">
-                <div class="card shadow-sm p-3">
-                    <h5>@(unit.UnitName ?? "Unnamed Unit")</h5>
-
-                    @if (latest is null)
-                    {
-                        <span class="badge bg-secondary mb-2">No data</span>
-                        <p>No measurements yet</p>
-                    }
-                    else
-                    {
-                        <span class="badge @GetStatusBadgeClass(latest.FillPercentage) mb-2">
-                            @GetStatusText(latest.FillPercentage)
-                        </span>
-
-                        <h2>@latest.FillPercentage.ToString("0")% Full</h2>
-                        <p class="mb-1"><b>Status:</b> @GetStatusDescription(latest.FillPercentage)</p>
-                        <p class="mb-1"><b>Last update:</b> @GetTimeAgo(latest.MeasuredAt)</p>
-                    }
-
-                    <button class="btn btn-primary mt-2" @onclick="() => GoToUnit(unit.Id)">View Data</button>
-                </div>
+            <div class="col-md-4 mb-3" @key="unit.Id">
+                <DashboardUnitCard Unit="unit" Latest="latestMeasurements.GetValueOrDefault(unit.Id)" OnView="GoToUnit" />
             </div>
         }
     </div>
 }
 
 @code {
-    private List<Frontend.Models.UnitDto> units = new();
-    private Dictionary<Guid, Frontend.Models.MeasurementDto?> latestMeasurements = new();
+    private List<UnitDto> units = new();
+    private Dictionary<Guid, MeasurementDto?> latestMeasurements = new();
     private HubConnection? hubConnection;
-
-    bool isLoading = true;
-    bool hasToken = false;
-    bool initialized;
+    private readonly HashSet<Guid> liveRefreshes = new();
+    private readonly HashSet<Guid> pendingLiveRefreshes = new();
+    private bool isLoading = true;
+    private bool hasToken;
+    private bool initialized;
+    private bool isRefreshing;
+    private bool disposed;
+    private long refreshVersion;
+    private string? loadError;
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
         if (initialized) return;
         initialized = true;
-
-        // read token but do NOT force navigation here (avoid loops)
         var token = await AuthService.GetTokenAsync();
+        if (disposed) return;
         hasToken = !string.IsNullOrWhiteSpace(token);
-
         if (!hasToken)
         {
             isLoading = false;
             StateHasChanged();
             return;
         }
+        if (OwnershipUi.RequiresPasswordChange(token))
+        {
+            Navigation.NavigateTo("/change-password", forceLoad:true);
+            return;
+        }
 
-        // set token and load units — backend filters by role
         ApiService.SetToken(token);
         try
         {
             await LoadDashboardData();
-
-            // start hub after initial load
+            if (disposed) return;
             hubConnection = new HubConnectionBuilder()
-                .WithUrl(ApiService.MeasurementHubUri, options => { options.AccessTokenProvider = () => Task.FromResult<string?>(token?.Trim('"')); })
+                .WithUrl(ApiService.MeasurementHubUri, options =>
+                    options.AccessTokenProvider = () => Task.FromResult<string?>(token?.Trim('"')))
                 .WithAutomaticReconnect()
                 .Build();
-
-            hubConnection.On<Guid>("MeasurementUpdated", async unitId =>
-            {
-                await LoadLatestMeasurementForUnit(unitId);
-                await InvokeAsync(StateHasChanged);
-            });
-
+            hubConnection.On<Guid>("MeasurementUpdated", unitId => InvokeAsync(() => RefreshKnownUnitAsync(unitId)));
+            hubConnection.Reconnected += _ => InvokeAsync(LoadDashboardData);
             await hubConnection.StartAsync();
         }
         catch (Exception)
         {
-            isLoading = false;
+            loadError = "Live updates are unavailable. You can refresh manually.";
         }
         finally
         {
             isLoading = false;
-            StateHasChanged();
+            if (!disposed) StateHasChanged();
         }
     }
 
     private async Task LoadDashboardData()
     {
-        units = await ApiService.GetUnitsAsync();
-        latestMeasurements.Clear();
-        foreach (var unit in units)
-            await LoadLatestMeasurementForUnit(unit.Id);
+        if (disposed || isRefreshing) return;
+        isRefreshing = true;
+        refreshVersion++;
+        loadError = null;
+        try
+        {
+            var refreshed = await ApiService.GetUnitsAsync();
+            if (disposed) return;
+            units = refreshed;
+            var ids = refreshed.Select(u => u.Id).ToHashSet();
+            // Revalidate access and immediately remove cards no longer in scope.
+            latestMeasurements = latestMeasurements.Where(pair => ids.Contains(pair.Key))
+                .ToDictionary(pair => pair.Key, pair => pair.Value);
+            StateHasChanged();
+            foreach (var unit in refreshed.ToList())
+            {
+                if (disposed) return;
+                try
+                {
+                    var history = await ApiService.GetMeasurementsAsync(unit.Id);
+                    if (!disposed) latestMeasurements[unit.Id] = history.FirstOrDefault();
+                }
+                catch (HttpRequestException ex) when (IsAccessFailure(ex))
+                {
+                    if (!disposed) RemoveUnit(unit.Id);
+                }
+                catch (Exception)
+                {
+                    if (!disposed)
+                    {
+                        latestMeasurements.Remove(unit.Id);
+                        loadError = "Some measurements could not be refreshed.";
+                    }
+                }
+            }
+        }
+        catch (Exception)
+        {
+            units.Clear();
+            latestMeasurements.Clear();
+            loadError = "Units could not be refreshed. Please try again.";
+        }
+        finally
+        {
+            isRefreshing = false;
+            if (!disposed)
+            {
+                StateHasChanged();
+                // A measurement may have arrived after its card was loaded.
+                // Coalesce those updates instead of dropping the latest one.
+                foreach (var id in pendingLiveRefreshes.ToList())
+                    await RefreshKnownUnitAsync(id);
+            }
+        }
     }
 
-    private async Task LoadLatestMeasurementForUnit(Guid unitId)
+    private async Task RefreshKnownUnitAsync(Guid unitId)
     {
-        var measurements = await ApiService.GetMeasurementsAsync(unitId);
-        latestMeasurements[unitId] = measurements.FirstOrDefault();
+        if (disposed || !units.Any(u => u.Id == unitId))
+        {
+            pendingLiveRefreshes.Remove(unitId);
+            return;
+        }
+        if (isRefreshing || !liveRefreshes.Add(unitId))
+        {
+            pendingLiveRefreshes.Add(unitId);
+            return;
+        }
+        pendingLiveRefreshes.Remove(unitId);
+        var version = refreshVersion;
+        try
+        {
+            // A scoped measurement notification is not a substitute for REST authorization.
+            // Re-fetch an already visible card through the scoped REST endpoint.
+            var unit = await ApiService.GetUnitAsync(unitId);
+            if (disposed || version != refreshVersion) return;
+            if (unit is null) { RemoveUnit(unitId); return; }
+            var index = units.FindIndex(u => u.Id == unitId);
+            if (index < 0) return;
+            units[index] = unit;
+            var history = await ApiService.GetMeasurementsAsync(unitId);
+            if (!disposed && version == refreshVersion) latestMeasurements[unitId] = history.FirstOrDefault();
+        }
+        catch (HttpRequestException ex) when (IsAccessFailure(ex))
+        {
+            if (!disposed && version == refreshVersion) RemoveUnit(unitId);
+        }
+        catch (Exception)
+        {
+            if (!disposed && version == refreshVersion) loadError = "Live update failed. You can refresh manually.";
+        }
+        finally
+        {
+            liveRefreshes.Remove(unitId);
+            if (!disposed)
+            {
+                StateHasChanged();
+                if (!isRefreshing && pendingLiveRefreshes.Contains(unitId))
+                    await RefreshKnownUnitAsync(unitId);
+            }
+        }
+    }
+
+    private static bool IsAccessFailure(HttpRequestException ex) => ex.StatusCode is
+        System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.Unauthorized;
+
+    private void RemoveUnit(Guid id)
+    {
+        units.RemoveAll(u => u.Id == id);
+        latestMeasurements.Remove(id);
+        pendingLiveRefreshes.Remove(id);
     }
 
     private void GoToUnit(Guid unitId) => Navigation.NavigateTo($"/unit/{unitId}");
 
     public async ValueTask DisposeAsync()
     {
-        if (hubConnection is not null)
-            await hubConnection.DisposeAsync();
-    }
-
-    private string GetStatusBadgeClass(double percentage)
-    {
-        if (percentage < 15) return "bg-danger";
-        if (percentage <= 35) return "bg-warning text-dark";
-        return "bg-success";
-    }
-
-    private string GetStatusText(double percentage)
-    {
-        if (percentage < 15) return "Critical";
-        if (percentage <= 35) return "Needs Attention";
-        return "Good";
-    }
-
-    private string GetStatusDescription(double percentage)
-    {
-        if (percentage < 15)
-            return "Barrel is almost empty";
-
-        if (percentage <= 35)
-            return "Barrel is getting low";
-
-        return "Barrel level is good";
-    }
-
-    private string GetTimeAgo(DateTime measuredAt)
-    {
-        var span = DateTime.UtcNow - measuredAt;
-
-        if (span.TotalSeconds < 60)
-            return $"{(int)span.TotalSeconds} seconds ago";
-
-        if (span.TotalMinutes < 60)
-            return $"{(int)span.TotalMinutes} minute{((int)span.TotalMinutes == 1 ? "" : "s")} ago";
-
-        if (span.TotalHours < 24)
-            return $"{(int)span.TotalHours} hour{((int)span.TotalHours == 1 ? "" : "s")} ago";
-
-        return $"{(int)span.TotalDays} day{((int)span.TotalDays == 1 ? "" : "s")} ago";
+        disposed = true;
+        refreshVersion++;
+        if (hubConnection is not null) await hubConnection.DisposeAsync();
     }
 }

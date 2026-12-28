@@ -9,7 +9,7 @@ if ($Integration) {
     if ([string]::IsNullOrWhiteSpace($env:NIMATIC_TEST_DB_PASSWORD)) {
         throw 'Set NIMATIC_TEST_DB_PASSWORD for the dedicated local PostgreSQL test server.'
     }
-    $checks += @('Database', 'Api', 'EndToEnd')
+    $checks += @('Database', 'Ownership', 'Api', 'EndToEnd')
 }
 
 foreach ($check in $checks) {

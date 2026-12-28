@@ -131,13 +131,13 @@ public class MqttBackgroundService : BackgroundService
 
             var adminAccountExists = await db.Accounts
                 .AnyAsync(
-                    a => a.Id == adminAccountId,
+                    a => a.Id == adminAccountId && a.Role == AccountRole.Admin,
                     cancellationToken);
 
             if (!adminAccountExists)
             {
                 _logger.LogWarning(
-                    "AdminAccountId does not match any account. AdminAccountId: {AdminAccountId}",
+                    "AdminAccountId does not match an Admin account. AdminAccountId: {AdminAccountId}",
                     adminAccountId);
 
                 return;
@@ -170,14 +170,11 @@ public class MqttBackgroundService : BackgroundService
         if (isNewUnit)
             _logger.LogInformation("New unit auto-created and linked to admin. MAC: {Mac}", mac);
 
-        _logger.LogInformation(
-            "SIGNALR TEST - Sending MeasurementUpdated for UnitId: {UnitId}",
-            unit.Id);
-
-        await _hubContext.Clients.All.SendAsync(
-            "MeasurementUpdated",
-            unit.Id,
-            cancellationToken);
+        var recipientAccounts = await UnitAccess.MeasurementRecipients(db, unit.Id)
+            .Select(a => new { a.Id, a.Role }).ToListAsync(cancellationToken);
+        var groups = recipientAccounts.Select(a => MeasurementHub.AccountGroup(a.Id, a.Role)).ToList();
+        if (groups.Count > 0)
+            await _hubContext.Clients.Groups(groups).SendAsync("MeasurementUpdated", unit.Id, cancellationToken);
 
         _logger.LogInformation(
             "Measurement saved for unit {Mac}",

@@ -52,7 +52,7 @@ await using (var baseline = new AppDbContext(options))
     await baseline.Database.ExecuteSqlInterpolatedAsync($"""INSERT INTO "Units" ("Id","MacAddress","CreatedAt","AccountId") VALUES ({oldId},{mac},{receivedAt},NULL)""");
     await baseline.Database.ExecuteSqlInterpolatedAsync($"""INSERT INTO "Measurements" ("Id","UnitId","Battery","Depth","MeasuredAt","Restarts","Temperature") VALUES ({oldMeasurementId},{oldId},{3.6m},{44},{receivedAt},{1},{21.5m})""");
     await baseline.Database.MigrateAsync();
-    Check("Telemetry migration applied", (await baseline.Database.GetAppliedMigrationsAsync()).Last()==newMigration);
+    Check("Telemetry migration applied", (await baseline.Database.GetAppliedMigrationsAsync()).Contains(newMigration));
 }
 await using (var verification = new AppDbContext(options))
 {

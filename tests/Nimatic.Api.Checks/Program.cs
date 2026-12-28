@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Security.Claims;
+using System.Text.Json;
 using System.Text.Encodings.Web;
 using Backend.Controllers;
 using Backend.Data;
@@ -27,30 +28,69 @@ var da=new Dealer{Name="TEST API dealer A"};
 var dbb=new Dealer{Name="TEST API dealer B"};
 var ca=new Customer{Name="TEST customer A",DealerId=da.Id};
 var cb=new Customer{Name="TEST customer B",DealerId=dbb.Id};
+var ca2 = new Customer { Name = "TEST customer A2", DealerId = da.Id };
 Account Make(AccountRole role, Guid? dealer=null,Guid? customer=null)=>new(){Id=Guid.NewGuid(),Name="TEST API "+role,Role=role,Email=Guid.NewGuid()+"@invalid.example",PasswordHash="test-only",DealerId=dealer,CustomerId=customer};
 var admin=Make(AccountRole.Admin);
 var dealerA=Make(AccountRole.Dealer,da.Id);
 var dealerB=Make(AccountRole.Dealer,dbb.Id);
 var customerA=Make(AccountRole.Customer,null,ca.Id);
 var customerB=Make(AccountRole.Customer,null,cb.Id);
-Unit MakeUnit(Account account)=>new(){Id=Guid.NewGuid(),MacAddress=Guid.NewGuid().ToString("N")[..12].ToUpperInvariant(),AccountId=account.Id,CustomerId=account.CustomerId,UnitName="TEST API unit"};
+var secondCustomer = Make(AccountRole.Customer, da.Id, ca2.Id);
+var sameCustomer = Make(AccountRole.Customer, da.Id, ca.Id);
+var sellerA = Make(AccountRole.Salesperson, da.Id);
+var otherSellerA = Make(AccountRole.Salesperson, da.Id);
+var sellerB = Make(AccountRole.Salesperson, dbb.Id);
+sellerA.Name = "TEST Alice seller A";
+otherSellerA.Name = "TEST Bob seller A";
+sellerB.Name = "TEST Carol seller B";
+Unit MakeUnit(Account account)=>new(){Id=Guid.NewGuid(),MacAddress=Guid.NewGuid().ToString("N")[..12].ToUpperInvariant(),AccountId=account.Id,CustomerId=account.CustomerId,DealerId=account.CustomerId==ca.Id?da.Id:dbb.Id,UnitName="TEST API unit"};
 var current=MakeUnit(customerA);
 var old=MakeUnit(customerA);
 var empty=MakeUnit(customerA);
 var other=MakeUnit(customerB);
+current.SalespersonAccountId = sellerA.Id;
+other.SalespersonAccountId = sellerB.Id;
+var inventory = new Unit { AccountId = admin.Id, MacAddress = "02" + Guid.NewGuid().ToString("N")[..10] };
+var legacyCustomer = MakeUnit(customerA);
+legacyCustomer.CustomerId = null;
+var unresolved = MakeUnit(customerA);
+unresolved.DealerId = null;
+var inconsistent = MakeUnit(customerA);
+inconsistent.DealerId = dbb.Id;
+var bareInventory = new Unit { MacAddress = Guid.NewGuid().ToString("N")[..12].ToUpperInvariant() };
+var dealerStock = new Unit { MacAddress = Guid.NewGuid().ToString("N")[..12].ToUpperInvariant(), DealerId = da.Id, AccountId = dealerA.Id };
+var customerOnly = new Unit { MacAddress = Guid.NewGuid().ToString("N")[..12].ToUpperInvariant(), DealerId = da.Id, CustomerId = ca.Id };
+var wrongSeller = MakeUnit(customerA);
+wrongSeller.SalespersonAccountId = sellerB.Id;
+var wrongAccount = MakeUnit(customerA);
+wrongAccount.AccountId = customerB.Id;
 var at=new DateTime(2026,12,27,10,0,0,DateTimeKind.Utc);
 var payloadJson=$$"""{"L":33,"C":5,"P":3.4,"T":23.5,"CSQ":99,"R":0,"D":"{{current.MacAddress}}","M":[1,0,1,5,0,1,0,110,9,10,0.5,"extra"],"TS":[1,43200,110,900,15768000,110]}""";
 if(!MqttPayloadParser.TryParse(payloadJson,"IOT/"+current.MacAddress,out var payload,out var error)) throw new Exception(error);
 await using(var db=new AppDbContext(options)){
     await db.Database.MigrateAsync();
     Check("Test database migration current",!(await db.Database.GetPendingMigrationsAsync()).Any());
-    db.AddRange(da,dbb,ca,cb,admin,dealerA,dealerB,customerA,customerB,current,old,empty,other);
+    db.AddRange(da,dbb,ca,cb,ca2,admin,dealerA,dealerB,customerA,customerB,secondCustomer,sameCustomer,
+        sellerA,otherSellerA,sellerB,current,old,empty,other,inventory,legacyCustomer,unresolved,inconsistent,
+        bareInventory,dealerStock,customerOnly,wrongSeller,wrongAccount);
     db.Measurements.Add(MqttTelemetryMapper.CreateMeasurement(current.Id,payload,at));
     db.Measurements.Add(new Measurement{UnitId=old.Id,Depth=44,Restarts=1,Battery=3.3m,Temperature=20m,MeasuredAt=at.AddHours(-2)});
     var s=new UnitDeviceState{UnitId=current.Id};
     MqttTelemetryMapper.UpdateDeviceState(s,payload,payloadJson,at);
     db.UnitDeviceStates.Add(s);
     await db.SaveChangesAsync();
+    // Keep the inverse notification query aligned with REST access, including
+    // legacy and inconsistent relationships in the cross-dealer fixture.
+    var accounts=await db.Accounts.AsNoTracking().ToListAsync();
+    var units=await db.Units.Select(u=>u.Id).ToListAsync();
+    var matches=true;
+    foreach(var unitId in units)
+    {
+        var recipientIds=await UnitAccess.MeasurementRecipients(db,unitId).Select(a=>a.Id).ToListAsync();
+        foreach(var account in accounts)
+            matches &= recipientIds.Contains(account.Id)==(! (account.Role==AccountRole.Salesperson && account.PasswordResetRequired) && await UnitAccess.Scope(db,account).AnyAsync(u=>u.Id==unitId));
+    }
+    Check("SignalR recipients match REST access across organization and legacy fixtures",matches);
 }
 var builder=WebApplication.CreateBuilder(new WebApplicationOptions{EnvironmentName="Testing",Args=[]});
 builder.Configuration.Sources.Clear();
@@ -60,6 +100,7 @@ builder.WebHost.UseUrls("http://127.0.0.1:0");
 builder.Services.AddDbContext<AppDbContext>(o=>o.UseNpgsql(connection));
 builder.Services.AddAuthentication("Test").AddScheme<AuthenticationSchemeOptions,LocalTestAuth>("Test",_=>{});
 builder.Services.AddAuthorization();
+builder.Services.AddScoped<TokenService>();
 builder.Services.Configure<Microsoft.AspNetCore.DataProtection.KeyManagement.KeyManagementOptions>(
     options => options.XmlRepository = new TestXmlRepository());
 builder.Services.AddControllers().AddApplicationPart(typeof(UnitsController).Assembly);
@@ -83,6 +124,48 @@ async Task Status(string name,Guid unit,string path,Account? account,HttpStatusC
     using var response=await Get(unit,path,account,role);
     Check(name,response.StatusCode==expected);
 }
+async Task<HttpResponseMessage> Send(HttpMethod method, string path, Account? account,
+    object? body = null, string? role = null, Guid? dealerClaim = null)
+{
+    using var req = new HttpRequestMessage(method, path);
+    if (account is not null)
+    {
+        req.Headers.Add("X-Test-Account", account.Id.ToString());
+        req.Headers.Add("X-Test-Role", role ?? account.Role.ToString());
+    }
+    if (dealerClaim.HasValue) req.Headers.Add("X-Test-Dealer", dealerClaim.ToString());
+    if (body is not null) req.Content = JsonContent.Create(body);
+    return await client.SendAsync(req);
+}
+async Task Call(string name, HttpMethod method, string path, Account? account, HttpStatusCode expected,
+    object? body = null, string? role = null, Guid? dealerClaim = null)
+{
+    using var response = await Send(method, path, account, body, role, dealerClaim);
+    if (response.StatusCode != expected)
+        throw new Exception($"FAIL {name}: expected {(int)expected}, got {(int)response.StatusCode}: {await response.Content.ReadAsStringAsync()}");
+    Check(name, true);
+}
+async Task<JsonElement> GetJson(string path, Account actor)
+{
+    using var response = await Send(HttpMethod.Get, path, actor);
+    response.EnsureSuccessStatusCode();
+    return await response.Content.ReadFromJsonAsync<JsonElement>();
+}
+async Task<Frontend.Models.UnitDto> ReadUnit(Unit unit, Account actor)
+{
+    using var response = await Send(HttpMethod.Get, $"/api/units/{unit.Id}", actor);
+    response.EnsureSuccessStatusCode();
+    return (await response.Content.ReadFromJsonAsync<Frontend.Models.UnitDto>())!;
+}
+async Task<List<Frontend.Models.UnitDto>> ListUnits(Account actor)
+{
+    using var response = await Send(HttpMethod.Get, "/api/units", actor);
+    response.EnsureSuccessStatusCode();
+    return (await response.Content.ReadFromJsonAsync<List<Frontend.Models.UnitDto>>())!;
+}
+Task Assign(string name, Account actor, Unit unit, Account target, HttpStatusCode expected) =>
+    Call(name, HttpMethod.Post, $"/api/{actor.Role.ToString().ToLowerInvariant()}/units/assign", actor, expected,
+        new { unit.MacAddress, AccountId = target.Id });
 try {
     var status=await Read<Frontend.Models.UnitDeviceStatusDto>(current.Id,"device-status",customerA);
     Check("Customer status DTO and estimated wake round-trip",status.UnitId==current.Id && status.LastSeenAt==at && status.RunMode==1 && status.NextSleepSeconds==110 && status.ExpectedNextWakeAt==at.AddSeconds(110));
@@ -94,7 +177,7 @@ try {
         Check("Admin config contains neither raw payload nor unknown extra array fields",response.IsSuccessStatusCode&&!raw.Contains("lastPayload",StringComparison.OrdinalIgnoreCase)&&!raw.Contains("extra",StringComparison.OrdinalIgnoreCase));
     }
     var latest=await Read<Frontend.Models.MeasurementDto>(current.Id,"latest",customerA);
-    Check("Latest measurement old and new fields round-trip",latest.Depth==33&&latest.Battery==3.4m&&latest.SignalQuality==99&&latest.NetworkRegistrationSeconds==0&&latest.RunMode==1&&latest.NextSleepSeconds==110&&latest.FillPercentage==65.9);
+    Check("Latest measurement old and new fields round-trip",latest.Depth==33&&latest.Battery==3.4m&&latest.SignalQuality==99&&latest.NetworkRegistrationSeconds==null&&latest.RunMode==1&&latest.NextSleepSeconds==110&&latest.FillPercentage==65.9);
     var history=await Read<List<Frontend.Models.MeasurementDto>>(current.Id,"measurements",dealerA);
     Check("Measurement history includes new fields",history.Count==1&&history[0].SignalQuality==99);
     var legacy=await Read<Frontend.Models.UnitDeviceStatusDto>(old.Id,"device-status",customerA);
@@ -111,13 +194,285 @@ try {
     await Status("Other dealer's status hidden",current.Id,"device-status",dealerB,HttpStatusCode.NotFound);
     await Status("Other dealer's configuration hidden",current.Id,"device-configuration",dealerB,HttpStatusCode.NotFound);
     await Status("Other customer's measurement history hidden",current.Id,"measurements",customerB,HttpStatusCode.NotFound);
-    await Status("Stale admin claim cannot access another customer's status",other.Id,"device-status",customerA,HttpStatusCode.NotFound,"Admin");
-    await Status("Stale admin claim cannot access configuration",current.Id,"device-configuration",customerA,HttpStatusCode.Forbidden,"Admin");
+    await Status("Stale admin claim cannot access another customer's status",other.Id,"device-status",customerA,HttpStatusCode.Unauthorized,"Admin");
+    await Status("Stale admin claim cannot access configuration",current.Id,"device-configuration",customerA,HttpStatusCode.Unauthorized,"Admin");
     await Status("Deleted or nonexistent account cannot access status",current.Id,"device-status",Make(AccountRole.Admin),HttpStatusCode.Unauthorized);
     await Status("Nonexistent unit returns not found",Guid.NewGuid(),"device-status",admin,HttpStatusCode.NotFound);
     await Status("Admin can see different organization's status",other.Id,"device-status",admin,HttpStatusCode.OK);
     Check("Partial configuration mapper preserves missing values",DeviceConfigurationMapper.MapMode("[1]") is {RunMode:1,ShortTest:null,FirmwareEpoch:null} && DeviceConfigurationMapper.MapTiming("[1]") is {MaxReboot:1,CurrentSleepSeconds:null});
     Check("Unavailable or malformed stored configuration handled",DeviceConfigurationMapper.MapMode(null)==null && DeviceConfigurationMapper.MapTiming("{}")==null);
+
+    await Status("Assigned salesperson can read status",current.Id,"device-status",sellerA,HttpStatusCode.OK);
+    await Status("Assigned salesperson can read technical configuration",current.Id,"device-configuration",sellerA,HttpStatusCode.OK);
+    var sellerLatest = await Read<Frontend.Models.MeasurementDto>(current.Id,"latest",sellerA);
+    Check("Assigned salesperson can read network diagnostics", sellerLatest.NetworkRegistrationSeconds == 0);
+    await Status("Other salesperson in same dealer cannot read",current.Id,"device-status",otherSellerA,HttpStatusCode.NotFound);
+    await Status("Salesperson cannot read other dealer configuration",other.Id,"device-configuration",sellerA,HttpStatusCode.NotFound);
+    await Status("Dealer cannot read unresolved ownership",unresolved.Id,"device-status",dealerA,HttpStatusCode.NotFound);
+    await Status("Customer cannot read unresolved ownership",unresolved.Id,"device-status",customerA,HttpStatusCode.NotFound);
+    await Status("Dealer cannot read inconsistent customer ownership",inconsistent.Id,"device-status",dealerB,HttpStatusCode.NotFound);
+    await Status("Legacy account-only link remains visible",legacyCustomer.Id,"device-status",customerA,HttpStatusCode.OK);
+    await Status("Legacy link does not broaden to another account",legacyCustomer.Id,"device-status",sameCustomer,HttpStatusCode.NotFound);
+    await Status("Customer organisation can read correctly assigned unit",current.Id,"device-status",sameCustomer,HttpStatusCode.OK);
+
+    var adminUnits = await ListUnits(admin);
+    var assignedInfo = adminUnits.Single(u => u.Id == current.Id);
+    Check("Admin dashboard receives all three ownership names and IDs", assignedInfo.DealerId == da.Id &&
+        assignedInfo.DealerName == da.Name && assignedInfo.CustomerId == ca.Id && assignedInfo.CustomerName == ca.Name &&
+        assignedInfo.SalespersonAccountId == sellerA.Id && assignedInfo.SalespersonName == sellerA.Name &&
+        assignedInfo.OwnershipStatus == "CustomerAssigned");
+    var assignedDetail = await ReadUnit(current, admin);
+    Check("Details ownership matches list and retains metadata", assignedDetail.DealerName == assignedInfo.DealerName &&
+        assignedDetail.CustomerName == assignedInfo.CustomerName && assignedDetail.SalespersonName == assignedInfo.SalespersonName &&
+        assignedDetail.OwnershipStatus == assignedInfo.OwnershipStatus && assignedDetail.AccountId == customerA.Id &&
+        assignedDetail.CreatedAt == assignedInfo.CreatedAt);
+    var adminInventory = adminUnits.Single(u => u.Id == inventory.Id);
+    Check("Admin-only unit correctly reports inventory", adminInventory.OwnershipStatus == "InInventory" &&
+        adminInventory.DealerName == null && adminInventory.CustomerName == null && adminInventory.SalespersonName == null);
+    Check("Unallocated unit without account is inventory", adminUnits.Single(u => u.Id == bareInventory.Id).OwnershipStatus == "InInventory");
+    var stockInfo = adminUnits.Single(u => u.Id == dealerStock.Id);
+    Check("Dealer stock is distinct from Nimatic inventory", stockInfo.OwnershipStatus == "DealerStock" && stockInfo.DealerName == da.Name && stockInfo.CustomerName == null);
+    var customerOnlyInfo = adminUnits.Single(u => u.Id == customerOnly.Id);
+    Check("Customer-only assignment retains confirmed ownership names", customerOnlyInfo.OwnershipStatus == "CustomerAssigned" &&
+        customerOnlyInfo.CustomerName == ca.Name && customerOnlyInfo.AccountId == null);
+    var legacyInfo = await ReadUnit(legacyCustomer, customerA);
+    Check("Verified legacy account-only assignment displays customer without rewriting customer ID", legacyInfo.OwnershipStatus == "CustomerAssigned" &&
+        legacyInfo.CustomerName == ca.Name && legacyInfo.CustomerId == null);
+    Check("Conflicting unresolved unit is never treated as inventory", adminUnits.Single(u => u.Id == unresolved.Id).OwnershipStatus == "ReviewRequired");
+    var badCustomerInfo = adminUnits.Single(u => u.Id == inconsistent.Id);
+    Check("Conflicting customer name is not presented as confirmed", badCustomerInfo.OwnershipStatus == "ReviewRequired" && badCustomerInfo.CustomerName == null);
+    var badSellerInfo = await ReadUnit(wrongSeller, dealerA);
+    Check("Foreign salesperson name and ID suppressed even for visible unit", badSellerInfo.OwnershipStatus == "ReviewRequired" &&
+        badSellerInfo.SalespersonName == null && badSellerInfo.SalespersonAccountId == null);
+    var badAccountInfo = await ReadUnit(wrongAccount, dealerA);
+    Check("Conflicting legacy foreign account suppressed while verified customer retained", badAccountInfo.OwnershipStatus == "ReviewRequired" &&
+        badAccountInfo.AccountId == null && badAccountInfo.CustomerName == ca.Name);
+    var dealerUnits = await ListUnits(dealerA);
+    Check("Dealer dashboard includes only scoped units and names", dealerUnits.Any(u => u.Id == current.Id && u.DealerName == da.Name) &&
+        !dealerUnits.Any(u => u.Id == other.Id || u.Id == inventory.Id || u.Id == unresolved.Id || u.DealerName == dbb.Name || u.SalespersonName == sellerB.Name));
+    var sellerUnits = await ListUnits(sellerA);
+    Check("Seller dashboard includes only their responsible unit", sellerUnits.Count == 1 && sellerUnits[0].Id == current.Id && sellerUnits[0].CustomerName == ca.Name);
+    var customerUnits = await ListUnits(customerA);
+    Check("Customer dashboard exposes only their authorized units and verified names", customerUnits.Any(u => u.Id == current.Id && u.SalespersonName == sellerA.Name) &&
+        customerUnits.All(u => u.DealerName == da.Name && u.CustomerName == ca.Name && u.SalespersonName != sellerB.Name));
+    await Call("Other dealer cannot read full unit ownership detail", HttpMethod.Get, $"/api/units/{current.Id}", dealerB, HttpStatusCode.NotFound);
+    await Call("Other seller cannot read full unit ownership detail", HttpMethod.Get, $"/api/units/{current.Id}", otherSellerA, HttpStatusCode.NotFound);
+    var accountUnitList = await GetJson($"/api/admin/accounts/{customerA.Id}/units", admin);
+    Check("Admin account unit list includes shared ownership DTO", accountUnitList.EnumerateArray().Any(u => u.GetProperty("id").GetGuid() == current.Id &&
+        u.GetProperty("dealerName").GetString() == da.Name && u.GetProperty("salespersonName").GetString() == sellerA.Name));
+    using (var response = await Send(HttpMethod.Get, "/api/units", admin))
+    {
+        var body = await response.Content.ReadAsStringAsync();
+        Check("Ownership response contains no account emails or password hashes", !body.Contains("passwordHash", StringComparison.OrdinalIgnoreCase) &&
+            !body.Contains("@invalid.example", StringComparison.OrdinalIgnoreCase));
+    }
+
+    await Call("Customer cannot manually register devices",HttpMethod.Post,"/api/units",customerA,HttpStatusCode.Forbidden,new { inventory.MacAddress });
+    await Call("Legacy direct claim disabled",HttpMethod.Post,"/api/units/claim",customerA,HttpStatusCode.Gone,new { current.MacAddress });
+    await Call("Untrusted self-registration disabled",HttpMethod.Post,"/api/auth/register",null,HttpStatusCode.Gone,
+        new { CustomerId=ca.Id, Email="never-created@example.invalid", Password="test-only", Name="Test" });
+    await Call("Stale admin token cannot administer units",HttpMethod.Post,"/api/admin/units/assign",customerA,HttpStatusCode.Forbidden,
+        new { inventory.MacAddress, AccountId=dealerA.Id },"Admin");
+    await Call("Stale admin token cannot remove account assignment",HttpMethod.Delete,
+        $"/api/admin/accounts/{customerA.Id}/units/{current.Id}",customerA,HttpStatusCode.Forbidden,role:"Admin");
+    await Call("Dealer claim cannot override current database organization",HttpMethod.Post,"/api/dealer/units/assign",dealerA,HttpStatusCode.NotFound,
+        new { other.MacAddress, AccountId=customerB.Id },dealerClaim:dbb.Id);
+    await Assign("Dealer cannot take other dealer unit",dealerA,other,customerA,HttpStatusCode.NotFound);
+    await Assign("Dealer cannot take admin inventory",dealerA,inventory,customerA,HttpStatusCode.NotFound);
+    await Assign("Salesperson cannot take admin inventory",sellerA,inventory,customerA,HttpStatusCode.NotFound);
+    await Assign("Dealer cannot assign outside its organization",dealerA,current,customerB,HttpStatusCode.Forbidden);
+    await Assign("Dealer cannot make salesperson the owner",dealerA,current,sellerA,HttpStatusCode.Forbidden);
+    await Assign("Salesperson cannot assign colleague's device",otherSellerA,current,secondCustomer,HttpStatusCode.NotFound);
+    await Assign("Salesperson cannot assign other dealer's device",sellerA,other,customerA,HttpStatusCode.NotFound);
+    await Assign("Salesperson cannot assign to another dealer's customer",sellerA,current,customerB,HttpStatusCode.Forbidden);
+    await Assign("Admin must allocate dealer before customer",admin,inventory,customerA,HttpStatusCode.Conflict);
+    await Assign("Admin allocates inventory to dealer",admin,inventory,dealerA,HttpStatusCode.OK);
+    Check("Dashboard ownership changes from inventory to dealer stock", (await ReadUnit(inventory, dealerA)).OwnershipStatus == "DealerStock");
+    await Status("Dealer can now see allocated inventory",inventory.Id,"device-status",dealerA,HttpStatusCode.OK);
+    await Status("Customer cannot see dealer-only stock",inventory.Id,"device-status",customerA,HttpStatusCode.NotFound);
+    await Assign("Dealer allocates own stock to customer",dealerA,inventory,customerA,HttpStatusCode.OK);
+    Check("Dashboard ownership changes from dealer stock to customer", (await ReadUnit(inventory, customerA)).CustomerName == ca.Name);
+    await Status("Customer sees newly assigned device",inventory.Id,"device-status",customerA,HttpStatusCode.OK);
+
+    await Call("Salesperson can edit own unit metadata",HttpMethod.Patch,$"/api/units/{current.Id}/details",sellerA,HttpStatusCode.NoContent,
+        new { UnitName="Updated by seller", Location="Test location" });
+    await Call("Salesperson cannot edit colleague's unit",HttpMethod.Patch,$"/api/units/{current.Id}/details",otherSellerA,HttpStatusCode.NotFound,
+        new { UnitName="Must not change" });
+    await Call("Salesperson cannot delete history",HttpMethod.Delete,$"/api/units/{current.Id}/measurements",sellerA,HttpStatusCode.Forbidden);
+    await Assign("Salesperson assigns responsible unit to customer of own dealer",sellerA,current,secondCustomer,HttpStatusCode.OK);
+    var movedInfo = await ReadUnit(current, sellerA);
+    Check("Customer reassignment updates customer name while retaining salesperson", movedInfo.CustomerName == ca2.Name && movedInfo.SalespersonName == sellerA.Name);
+    await Status("Previous customer no longer sees moved unit",current.Id,"device-status",customerA,HttpStatusCode.NotFound);
+    await Status("New customer sees moved unit",current.Id,"device-status",secondCustomer,HttpStatusCode.OK);
+    await Status("Salesperson retains responsibility after customer move",current.Id,"device-status",sellerA,HttpStatusCode.OK);
+    using (var verify = new AppDbContext(options))
+    {
+        var moved = await verify.Units.SingleAsync(u => u.Id == current.Id);
+        Check("Customer assignment does not change responsible seller or dealer",
+            moved.CustomerId == ca2.Id && moved.AccountId == secondCustomer.Id &&
+            moved.DealerId == da.Id && moved.SalespersonAccountId == sellerA.Id && moved.UnitName == "Updated by seller");
+        Check("Assignment preserves historical measurements", await verify.Measurements.AnyAsync(m => m.UnitId == current.Id));
+    }
+    await Assign("Admin transfers stock between dealers",admin,current,dealerB,HttpStatusCode.OK);
+    var transferredInfo = await ReadUnit(current, dealerB);
+    Check("Dealer transfer exposes only new owner and clears old names", transferredInfo.DealerName == dbb.Name && transferredInfo.OwnershipStatus == "DealerStock" &&
+        transferredInfo.CustomerName == null && transferredInfo.SalespersonName == null);
+    await Status("Former dealer loses access",current.Id,"device-status",dealerA,HttpStatusCode.NotFound);
+    await Status("Former salesperson loses access",current.Id,"device-status",sellerA,HttpStatusCode.NotFound);
+    await Status("Former customer loses access",current.Id,"device-status",secondCustomer,HttpStatusCode.NotFound);
+    await Status("New dealer gains access",current.Id,"device-status",dealerB,HttpStatusCode.OK);
+    using (var verify = new AppDbContext(options))
+    {
+        var transferred = await verify.Units.SingleAsync(u => u.Id == current.Id);
+        Check("Dealer transfer clears former customer and seller", transferred.DealerId == dbb.Id &&
+            transferred.CustomerId is null && transferred.SalespersonAccountId is null);
+    }
+    await Call("Admin returns unit to Nimatic inventory",HttpMethod.Delete,
+        $"/api/admin/accounts/{dealerB.Id}/units/{current.Id}",admin,HttpStatusCode.NoContent);
+    using (var verify = new AppDbContext(options))
+    {
+        var returned = await verify.Units.SingleAsync(u => u.Id == current.Id);
+        Check("Inventory return clears all ownership and responsibility",
+            returned.DealerId is null && returned.CustomerId is null && returned.AccountId is null && returned.SalespersonAccountId is null);
+        Check("Inventory return preserves history", await verify.Measurements.AnyAsync(m => m.UnitId == current.Id));
+    }
+    await Status("Former dealer cannot see returned inventory",current.Id,"device-status",dealerB,HttpStatusCode.NotFound);
+    Check("Returned inventory dashboard shows inventory without previous names", (await ReadUnit(current, admin)) is
+        { OwnershipStatus: "InInventory", DealerName: null, CustomerName: null, SalespersonName: null });
+
+    const string salespersons = "/api/dealer/salespersons";
+    string Responsibility(Unit unit) => $"/api/dealer/units/{unit.Id}/salesperson";
+    object Seller(Guid? id) => new { SalespersonAccountId = id };
+    var newEmail = $"seller-{Guid.NewGuid():N}@example.invalid";
+    const string tempPassword = "Test!Temporary2026";
+    var create = new { Name = "  New Salesperson  ", Email = newEmail.ToUpperInvariant(), TempPassword = tempPassword,
+        Role = "Admin", DealerId = dbb.Id, CustomerId = cb.Id };
+    await Call("Unauthenticated seller creation rejected", HttpMethod.Post, salespersons, null, HttpStatusCode.Unauthorized, create);
+    await Call("Customer cannot create sellers", HttpMethod.Post, salespersons, customerA, HttpStatusCode.Forbidden, create);
+    await Call("Salesperson cannot create sellers", HttpMethod.Post, salespersons, sellerA, HttpStatusCode.Forbidden, create);
+    await Call("Stale dealer role cannot create sellers", HttpMethod.Post, salespersons, customerA, HttpStatusCode.Forbidden, create, "Dealer");
+    await Call("Dealer rejects short temporary password", HttpMethod.Post, salespersons, dealerA, HttpStatusCode.BadRequest,
+        new { Name = "Seller", Email = newEmail, TempPassword = "short" });
+    await Call("Dealer rejects oversized UTF-8 bcrypt password", HttpMethod.Post, salespersons, dealerA, HttpStatusCode.BadRequest,
+        new { Name = "Seller", Email = newEmail, TempPassword = new string('æ', 40) });
+    await Call("Dealer rejects invalid seller email", HttpMethod.Post, salespersons, dealerA, HttpStatusCode.BadRequest,
+        new { Name = "Seller", Email = "not-email", TempPassword = tempPassword });
+    await Call("Dealer rejects blank seller name", HttpMethod.Post, salespersons, dealerA, HttpStatusCode.BadRequest,
+        new { Name = "   ", Email = newEmail, TempPassword = tempPassword });
+    await Call("Dealer creates salesperson with server-derived role and dealer", HttpMethod.Post, salespersons, dealerA,
+        HttpStatusCode.Created, create, dealerClaim: dbb.Id);
+    Account newSeller;
+    using (var verify = new AppDbContext(options))
+    {
+        newSeller = await verify.Accounts.SingleAsync(a => a.Email == newEmail);
+        Check("Created seller has only authenticated dealer and fixed salesperson role", newSeller.Role == AccountRole.Salesperson &&
+            newSeller.DealerId == da.Id && newSeller.CustomerId == null && newSeller.Name == "New Salesperson");
+        Check("Created seller password hashed and reset required", newSeller.PasswordHash != tempPassword &&
+            BCrypt.Net.BCrypt.Verify(tempPassword, newSeller.PasswordHash) && newSeller.PasswordResetRequired);
+    }
+    await Call("Duplicate seller email rejected across dealers and casing", HttpMethod.Post, salespersons, dealerB, HttpStatusCode.Conflict, create);
+    await Call("Existing customer email cannot be used for seller", HttpMethod.Post, salespersons, dealerA, HttpStatusCode.Conflict,
+        new { Name = "Seller", Email = customerB.Email, TempPassword = tempPassword });
+    var concurrentEmail = $"concurrent-{Guid.NewGuid():N}@example.invalid";
+    var concurrentBody = new { Name = "Concurrent seller", Email = concurrentEmail, TempPassword = tempPassword };
+    var responses = await Task.WhenAll(Send(HttpMethod.Post, salespersons, dealerA, concurrentBody),
+        Send(HttpMethod.Post, salespersons, dealerB, concurrentBody));
+    try
+    {
+        Check("Concurrent seller creation permits only one account", responses.Count(r => r.StatusCode == HttpStatusCode.Created) == 1 &&
+            responses.Count(r => r.StatusCode == HttpStatusCode.Conflict) == 1);
+    }
+    finally { foreach (var response in responses) response.Dispose(); }
+    var mixedEmail = $"mixed-{Guid.NewGuid():N}@example.invalid";
+    var mixed = await Task.WhenAll(
+        Send(HttpMethod.Post, salespersons, dealerA, new { Name = "Mixed seller", Email = mixedEmail, TempPassword = tempPassword }),
+        Send(HttpMethod.Post, "/api/dealer/accounts", dealerB, new { Name = "Mixed customer", Email = mixedEmail, TempPassword = tempPassword,
+            Role = AccountRole.Customer, CustomerId = cb.Id }));
+    try
+    {
+        Check("Concurrent seller/customer creation cannot duplicate email", mixed.Count(r => r.IsSuccessStatusCode) == 1 &&
+            mixed.Count(r => r.StatusCode is HttpStatusCode.Conflict or HttpStatusCode.BadRequest) == 1);
+        using var verify = new AppDbContext(options);
+        Check("Exactly one mixed-workflow email is persisted", await verify.Accounts.CountAsync(a => a.Email == mixedEmail) == 1);
+    }
+    finally { foreach (var response in mixed) response.Dispose(); }
+    var sellerList = await GetJson(salespersons, dealerA);
+    Check("Dealer lists only own sellers", sellerList.EnumerateArray().Any(a => a.GetProperty("id").GetGuid() == newSeller.Id) &&
+        !sellerList.EnumerateArray().Any(a => a.GetProperty("id").GetGuid() == sellerB.Id || a.GetProperty("id").GetGuid() == customerA.Id) &&
+        !sellerList.GetRawText().Contains("passwordHash", StringComparison.OrdinalIgnoreCase));
+    var otherDealerList = await GetJson(salespersons, dealerB);
+    Check("Other dealer cannot list newly created seller", !otherDealerList.EnumerateArray().Any(a => a.GetProperty("id").GetGuid() == newSeller.Id));
+    await Call("Seller cannot list dealer's sellers", HttpMethod.Get, salespersons, sellerA, HttpStatusCode.Forbidden);
+    await Call("Foreign seller unit list hidden", HttpMethod.Get, $"{salespersons}/{sellerB.Id}/units", dealerA, HttpStatusCode.NotFound);
+    await Call("Seller cannot appoint self", HttpMethod.Put, Responsibility(old), sellerA, HttpStatusCode.Forbidden, Seller(sellerA.Id));
+    await Call("Admin inventory cannot receive seller via dealer", HttpMethod.Put, Responsibility(current), dealerA, HttpStatusCode.NotFound, Seller(sellerA.Id));
+    await Call("Foreign dealer unit cannot receive seller", HttpMethod.Put, Responsibility(other), dealerA, HttpStatusCode.NotFound, Seller(sellerA.Id));
+    await Call("Unresolved unit cannot receive salesperson", HttpMethod.Put, Responsibility(unresolved), dealerA, HttpStatusCode.NotFound, Seller(sellerA.Id));
+    await Call("Foreign seller cannot be assigned", HttpMethod.Put, Responsibility(old), dealerA, HttpStatusCode.NotFound, Seller(sellerB.Id));
+    await Call("Customer account cannot be responsible seller", HttpMethod.Put, Responsibility(old), dealerA, HttpStatusCode.NotFound, Seller(customerA.Id));
+    await Call("Missing seller property cannot clear responsibility", HttpMethod.Put, Responsibility(old), dealerA, HttpStatusCode.BadRequest, new { });
+    await Call("Dealer assigns first seller", HttpMethod.Put, Responsibility(old), dealerA, HttpStatusCode.NoContent, Seller(newSeller.Id));
+    await Status("Temporary-password seller cannot access assigned unit", old.Id, "device-status", newSeller, HttpStatusCode.Unauthorized);
+    await Call("Temporary-password seller cannot list customer destinations", HttpMethod.Get, "/api/salesperson/customer-accounts", newSeller, HttpStatusCode.Forbidden);
+    await Call("Dealer can assign same seller to another unit", HttpMethod.Put, Responsibility(inventory), dealerA, HttpStatusCode.NoContent, Seller(newSeller.Id));
+    sellerList = await GetJson(salespersons, dealerA);
+    Check("Seller list counts assigned units", sellerList.EnumerateArray().Single(a => a.GetProperty("id").GetGuid() == newSeller.Id)
+        .GetProperty("assignedUnitCount").GetInt32() == 2);
+    var assignedUnits = await GetJson($"{salespersons}/{newSeller.Id}/units", dealerA);
+    Check("Seller-specific list includes exactly responsible units", assignedUnits.EnumerateArray().Select(a => a.GetProperty("id").GetGuid()).ToHashSet()
+        .SetEquals(new[] { old.Id, inventory.Id }));
+    await Call("Dealer transfers responsibility to colleague", HttpMethod.Put, Responsibility(old), dealerA, HttpStatusCode.NoContent, Seller(sellerA.Id));
+    Check("Dealer dashboard shows newly responsible salesperson", (await ReadUnit(old, dealerA)).SalespersonName == sellerA.Name);
+    await Status("New responsible seller gains access", old.Id, "device-status", sellerA, HttpStatusCode.OK);
+    await Call("Repeating same responsibility is safe", HttpMethod.Put, Responsibility(old), dealerA, HttpStatusCode.NoContent, Seller(sellerA.Id));
+    var destinations = await GetJson("/api/salesperson/customer-accounts", sellerA);
+    Check("Salesperson destinations only own dealer customers", destinations.EnumerateArray().Select(a => a.GetProperty("id").GetGuid()).ToHashSet()
+        .SetEquals(new[] { customerA.Id, sameCustomer.Id, secondCustomer.Id }) && !destinations.GetRawText().Contains("email", StringComparison.OrdinalIgnoreCase));
+    await Call("Customer cannot list seller destinations", HttpMethod.Get, "/api/salesperson/customer-accounts", customerA, HttpStatusCode.Forbidden);
+    await Call("Dealer clears salesperson explicitly", HttpMethod.Put, Responsibility(old), dealerA, HttpStatusCode.NoContent, Seller(null));
+    Check("Removing salesperson clears display name without removing customer", (await ReadUnit(old, customerA)) is
+        { SalespersonName: null, SalespersonAccountId: null, OwnershipStatus: "CustomerAssigned" });
+    await Status("Previous seller immediately loses unit access", old.Id, "device-status", sellerA, HttpStatusCode.NotFound);
+    await Status("Customer still sees unit after salesperson cleared", old.Id, "device-status", customerA, HttpStatusCode.OK);
+    // The administration UI uses organization IDs and typed account-creation responses.
+    using (var orgResponse = await Send(HttpMethod.Post, "/api/admin/dealers", admin, new { Name = "UI fixture dealer" }))
+    {
+        orgResponse.EnsureSuccessStatusCode();
+        var org = await orgResponse.Content.ReadFromJsonAsync<JsonElement>();
+        var orgId = org.GetProperty("id").GetGuid();
+        using var dealerResponse = await Send(HttpMethod.Post, "/api/admin/accounts", admin, new {
+            Name="UI fixture dealer account", Email=$"{Guid.NewGuid():N}@example.invalid", TempPassword=tempPassword, Role=AccountRole.Dealer, DealerId=orgId });
+        dealerResponse.EnsureSuccessStatusCode();
+        var dealerResult=await dealerResponse.Content.ReadFromJsonAsync<JsonElement>();
+        Check("Admin creates dealer account from organization ID without prior dealer account", dealerResult.GetProperty("role").GetString()=="Dealer");
+        using var customerResponse = await Send(HttpMethod.Post, "/api/admin/customers", admin, new { Name="UI fixture customer", DealerId=orgId });
+        customerResponse.EnsureSuccessStatusCode();
+        var customerResult=await customerResponse.Content.ReadFromJsonAsync<JsonElement>();
+        using var accountResponse=await Send(HttpMethod.Post,"/api/admin/accounts",admin,new {
+            Name="UI fixture customer account",Email=$"{Guid.NewGuid():N}@example.invalid",TempPassword=tempPassword,Role=AccountRole.Customer,
+            DealerId=orgId,CustomerId=customerResult.GetProperty("id").GetGuid() });
+        accountResponse.EnsureSuccessStatusCode();
+        var accountResult=await accountResponse.Content.ReadFromJsonAsync<JsonElement>();
+        Check("Admin creates customer account with matching organization IDs", accountResult.GetProperty("role").GetString()=="Customer");
+    }
+    using (var orgResponse=await Send(HttpMethod.Post,"/api/dealer/customers",dealerA,new { Name="UI fixture local customer", DealerId=dbb.Id }))
+    {
+        orgResponse.EnsureSuccessStatusCode();
+        var org=await orgResponse.Content.ReadFromJsonAsync<JsonElement>();
+        Check("Dealer customer creation returns own organization and minimal DTO", org.GetProperty("dealerId").GetGuid()==da.Id && !org.TryGetProperty("accounts",out _));
+        using var accountResponse=await Send(HttpMethod.Post,"/api/dealer/accounts",dealerA,new {
+            Name="UI fixture local account",Email=$"{Guid.NewGuid():N}@example.invalid",TempPassword=tempPassword,Role=AccountRole.Customer,CustomerId=org.GetProperty("id").GetGuid() });
+        accountResponse.EnsureSuccessStatusCode();
+        var result=await accountResponse.Content.ReadFromJsonAsync<JsonElement>();
+        Check("Dealer customer account response uses frontend-compatible role string", result.GetProperty("role").GetString()=="Customer" && result.GetProperty("passwordResetRequired").GetBoolean());
+    }
+    using (var verify = new AppDbContext(options))
+    {
+        var untouched = await verify.Units.SingleAsync(u => u.Id == old.Id);
+        Check("Responsibility changes preserve ownership, account and customer", untouched.SalespersonAccountId is null &&
+            untouched.AccountId == customerA.Id && untouched.CustomerId == ca.Id && untouched.DealerId == da.Id);
+        Check("Responsibility changes preserve measurement history", await verify.Measurements.AnyAsync(m => m.UnitId == old.Id && m.Depth == 44));
+    }
     Console.WriteLine($"API checks passed: {passed}");
 } finally{
     await app.StopAsync();
@@ -125,8 +480,10 @@ try {
 sealed class LocalTestAuth(IOptionsMonitor<AuthenticationSchemeOptions> options,ILoggerFactory logger,UrlEncoder encoder):AuthenticationHandler<AuthenticationSchemeOptions>(options,logger,encoder){
     protected override Task<AuthenticateResult> HandleAuthenticateAsync(){
         if(!Request.Headers.TryGetValue("X-Test-Account",out var a)||!Request.Headers.TryGetValue("X-Test-Role",out var r))return Task.FromResult(AuthenticateResult.NoResult());
-        var user=new ClaimsPrincipal(new ClaimsIdentity(new[]{new Claim(ClaimTypes.NameIdentifier,a.ToString()),new Claim(ClaimTypes.Role,r.ToString())},Scheme.Name));
+        var claims = new List<Claim>{new(ClaimTypes.NameIdentifier,a.ToString()),new(ClaimTypes.Role,r.ToString())};
+        if (Request.Headers.TryGetValue("X-Test-Dealer", out var dealer))
+            claims.Add(new Claim("dealerId", dealer.ToString()));
+        var user=new ClaimsPrincipal(new ClaimsIdentity(claims,Scheme.Name));
         return Task.FromResult(AuthenticateResult.Success(new AuthenticationTicket(user,Scheme.Name)));
     }
 }
-

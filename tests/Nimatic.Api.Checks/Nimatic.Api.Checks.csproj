@@ -10,6 +10,7 @@
     <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" Version="10.0.5" />
     <Compile Include="../Shared/LocalTestDatabase.cs" Link="LocalTestDatabase.cs" />
     <Compile Include="../../Frontend/Models/MeasurementDto.cs" Link="Frontend/MeasurementDto.cs" />
+    <Compile Include="../../Frontend/Models/UnitDto.cs" Link="Frontend/UnitDto.cs" />
     <Compile Include="../../Frontend/Models/UnitDeviceStatusDto.cs" Link="Frontend/UnitDeviceStatusDto.cs" />
     <Compile Include="../../Frontend/Models/UnitDeviceConfigurationDto.cs" Link="Frontend/UnitDeviceConfigurationDto.cs" />
   </ItemGroup>

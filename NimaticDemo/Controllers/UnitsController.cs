@@ -1,4 +1,4 @@
-﻿using Backend.Data;
+using Backend.Data;
 using Backend.DTOs.Measurements;
 using Backend.DTOs.Units;
 using Backend.Models;
@@ -6,7 +6,6 @@ using Backend.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
-using System.Security.Claims;
 
 namespace Backend.Controllers;
 
@@ -25,23 +24,13 @@ public class UnitsController : ControllerBase
     [HttpGet]
     public async Task<IActionResult> GetUnits()
     {
-        var query = GetAccessibleUnitsQuery(await GetCurrentAccountAsync());
+        var actor = await GetCurrentAccountAsync();
+        var query = GetAccessibleUnitsQuery(actor);
 
         if (query == null)
             return Unauthorized();
 
-        var units = await query
-            .Select(u => new UnitDto
-            {
-                Id = u.Id,
-                MacAddress = u.MacAddress,
-                UnitName = u.UnitName,
-                Location = u.Location,
-                AccountId = u.AccountId,
-                CustomerId = u.CustomerId,
-                CreatedAt = u.CreatedAt
-            })
-            .ToListAsync();
+        var units = await UnitOwnershipProjection.ReadAsync(query, actor!.Role);
 
         return Ok(units);
     }
@@ -49,21 +38,13 @@ public class UnitsController : ControllerBase
     [HttpGet("{unitId:guid}")]
     public async Task<IActionResult> GetUnitById(Guid unitId)
     {
-        var query = GetAccessibleUnitsQuery(await GetCurrentAccountAsync());
+        var actor = await GetCurrentAccountAsync();
+        var query = GetAccessibleUnitsQuery(actor);
 
         if (query == null)
             return Unauthorized();
 
-        var unit = await query
-            .Where(u => u.Id == unitId)
-            .Select(u => new UnitDto
-            {
-                Id = u.Id,
-                MacAddress = u.MacAddress,
-                UnitName = u.UnitName,
-                Location = u.Location
-            })
-            .FirstOrDefaultAsync();
+        var unit = (await UnitOwnershipProjection.ReadAsync(query.Where(u => u.Id == unitId), actor!.Role)).SingleOrDefault();
 
         if (unit == null)
             return NotFound("Unit not found.");
@@ -100,7 +81,7 @@ public class UnitsController : ControllerBase
         return Ok(status);
     }
 
-    [Authorize(Roles = "Admin,Dealer")]
+    [Authorize(Roles = "Admin,Dealer,Salesperson")]
     [HttpGet("{unitId:guid}/device-configuration")]
     public async Task<IActionResult> GetDeviceConfiguration(Guid unitId)
     {
@@ -109,7 +90,7 @@ public class UnitsController : ControllerBase
             return Unauthorized();
 
         // Check the current database role too, rather than relying solely on a potentially stale JWT.
-        if (account.Role is not (AccountRole.Admin or AccountRole.Dealer) ||
+        if (account.Role is not (AccountRole.Admin or AccountRole.Dealer or AccountRole.Salesperson) ||
             !User.IsInRole(account.Role.ToString()))
             return Forbid();
 
@@ -148,7 +129,8 @@ public class UnitsController : ControllerBase
     [HttpGet("{unitId:guid}/latest")]
     public async Task<IActionResult> GetLatestMeasurement(Guid unitId)
     {
-        var query = GetAccessibleUnitsQuery(await GetCurrentAccountAsync());
+        var actor = await GetCurrentAccountAsync();
+        var query = GetAccessibleUnitsQuery(actor);
 
         if (query == null)
             return Unauthorized();
@@ -159,7 +141,7 @@ public class UnitsController : ControllerBase
             return NotFound("Unit not found.");
 
         var measurement = await _db.Measurements
-            .Where(m => m.UnitId == unitId)
+            .Where(m => m.UnitId == unitId && query.Any(u => u.Id == m.UnitId))
             .OrderByDescending(m => m.MeasuredAt)
             .Select(m => new MeasurementDto
             {
@@ -168,7 +150,7 @@ public class UnitsController : ControllerBase
                 Battery = m.Battery,
                 Temperature = m.Temperature,
                 SignalQuality = m.SignalQuality,
-                NetworkRegistrationSeconds = m.NetworkRegistrationSeconds,
+                NetworkRegistrationSeconds = actor!.Role == AccountRole.Customer ? null : m.NetworkRegistrationSeconds,
                 RunMode = m.RunMode,
                 NextSleepSeconds = m.NextSleepSeconds,
                 MeasuredAt = m.MeasuredAt,
@@ -188,7 +170,8 @@ public class UnitsController : ControllerBase
     [HttpGet("{unitId:guid}/measurements")]
     public async Task<IActionResult> GetMeasurements(Guid unitId)
     {
-        var query = GetAccessibleUnitsQuery(await GetCurrentAccountAsync());
+        var actor = await GetCurrentAccountAsync();
+        var query = GetAccessibleUnitsQuery(actor);
 
         if (query == null)
             return Unauthorized();
@@ -199,7 +182,7 @@ public class UnitsController : ControllerBase
             return NotFound("Unit not found.");
 
         var measurements = await _db.Measurements
-            .Where(m => m.UnitId == unitId)
+            .Where(m => m.UnitId == unitId && query.Any(u => u.Id == m.UnitId))
             .OrderByDescending(m => m.MeasuredAt)
             .Take(100)
             .Select(m => new MeasurementDto
@@ -209,7 +192,7 @@ public class UnitsController : ControllerBase
                 Battery = m.Battery,
                 Temperature = m.Temperature,
                 SignalQuality = m.SignalQuality,
-                NetworkRegistrationSeconds = m.NetworkRegistrationSeconds,
+                NetworkRegistrationSeconds = actor!.Role == AccountRole.Customer ? null : m.NetworkRegistrationSeconds,
                 RunMode = m.RunMode,
                 NextSleepSeconds = m.NextSleepSeconds,
                 MeasuredAt = m.MeasuredAt,
@@ -226,7 +209,9 @@ public class UnitsController : ControllerBase
     [HttpDelete("{unitId:guid}/measurements")]
     public async Task<IActionResult> DeleteMeasurements(Guid unitId)
     {
-        var query = GetAccessibleUnitsQuery(await GetCurrentAccountAsync());
+        var actor = await GetCurrentAccountAsync();
+        if (actor?.Role == AccountRole.Salesperson) return Forbid();
+        var query = GetAccessibleUnitsQuery(actor);
 
         if (query == null)
             return Unauthorized();
@@ -239,13 +224,13 @@ public class UnitsController : ControllerBase
         await using var transaction = await _db.Database.BeginTransactionAsync();
 
         var deletedCount = await _db.Measurements
-            .Where(m => m.UnitId == unitId)
+            .Where(m => m.UnitId == unitId && query.Any(u => u.Id == m.UnitId))
             .ExecuteDeleteAsync();
 
         // The latest raw message contains measurement data too. Keep technical
         // configuration and last-seen metadata, but clear the retained message.
         await _db.UnitDeviceStates
-            .Where(s => s.UnitId == unitId)
+            .Where(s => s.UnitId == unitId && query.Any(u => u.Id == s.UnitId))
             .ExecuteUpdateAsync(setters => setters.SetProperty(s => s.LastPayload, (string?)null));
 
         await transaction.CommitAsync();
@@ -256,37 +241,24 @@ public class UnitsController : ControllerBase
         });
     }
 
+    [Authorize(Roles = "Admin")]
     [HttpPost]
     public async Task<IActionResult> CreateUnit([FromBody] CreateUnitDto dto)
     {
-        if (string.IsNullOrWhiteSpace(dto.MacAddress))
-            return BadRequest("MacAddress is required.");
+        var actor = await GetCurrentAccountAsync();
+        if (actor?.Role != AccountRole.Admin) return Forbid();
 
-        var mac = dto.MacAddress.Trim().ToUpperInvariant();
+        var mac = dto.MacAddress?.Trim().ToUpperInvariant() ?? "";
+        if (!UnitAccess.IsValidMac(mac))
+            return BadRequest("A 12-character hexadecimal MAC address is required.");
 
-        var existingUnit = await _db.Units
-            .FirstOrDefaultAsync(u => u.MacAddress == mac);
+        if (await _db.Units.AnyAsync(u => u.MacAddress.ToUpper() == mac))
+            return Conflict("A unit with this MAC address already exists.");
 
-        if (existingUnit != null)
-            return BadRequest("A unit with this MAC address already exists.");
-
-        var accountId = GetAccountId();
-
-        if (accountId == null)
-            return Unauthorized();
-
-        if (!User.IsInRole(nameof(AccountRole.Admin)))
-        {
-            var accountExists = await _db.Accounts
-                .AnyAsync(a => a.Id == accountId.Value);
-
-            if (!accountExists)
-                return Unauthorized();
-        }
-
+        // Manual registration, like MQTT registration, creates Nimatic inventory.
         var unit = new Unit
         {
-            AccountId = accountId.Value,
+            AccountId = actor.Id,
             MacAddress = mac,
             UnitName = string.IsNullOrWhiteSpace(dto.UnitName) ? null : dto.UnitName.Trim(),
             Location = string.IsNullOrWhiteSpace(dto.Location) ? null : dto.Location.Trim(),
@@ -296,108 +268,35 @@ public class UnitsController : ControllerBase
         _db.Units.Add(unit);
         await _db.SaveChangesAsync();
 
-        var result = new UnitDto
-        {
-            Id = unit.Id,
-            MacAddress = unit.MacAddress,
-            UnitName = unit.UnitName,
-            Location = unit.Location
-        };
-
-        return CreatedAtAction(nameof(GetUnitById), new { unitId = unit.Id }, result);
+        var created = (await UnitOwnershipProjection.ReadAsync(_db.Units.Where(u => u.Id == unit.Id), actor.Role)).Single();
+        return CreatedAtAction(nameof(GetUnitById), new { unitId = unit.Id }, created);
     }
 
     [HttpPost("claim")]
-    public async Task<IActionResult> ClaimUnit([FromBody] ClaimUnitDto dto)
+    public IActionResult ClaimUnit() =>
+        StatusCode(410, "Direct claims by MAC address are disabled. Devices must be allocated by Admin.");
+
+    [Authorize(Roles = "Admin,Dealer,Salesperson")]
+    [HttpPatch("{unitId:guid}/details")]
+    public async Task<IActionResult> UpdateDetails(Guid unitId, [FromBody] UpdateUnitDetailsDto dto)
     {
-        if (string.IsNullOrWhiteSpace(dto.MacAddress))
-            return BadRequest("MacAddress is required.");
+        var actor = await GetCurrentAccountAsync();
+        if (actor is null) return Unauthorized();
+        if (actor.Role is not (AccountRole.Admin or AccountRole.Dealer or AccountRole.Salesperson))
+            return Forbid();
 
-        var mac = dto.MacAddress.Trim().ToUpperInvariant();
+        var unit = await UnitAccess.Scope(_db, actor).AsNoTracking().SingleOrDefaultAsync(u => u.Id == unitId);
+        if (unit is null) return NotFound("Unit not found.");
 
-        var accountId = GetAccountId();
-
-        if (accountId == null)
-            return Unauthorized();
-
-        var unit = await _db.Units
-            .FirstOrDefaultAsync(u => u.MacAddress == mac);
-
-        if (unit == null)
-            return NotFound("Unit not found.");
-
-        unit.AccountId = accountId.Value;
-
-        await _db.SaveChangesAsync();
-
-        return Ok(new UnitDto
-        {
-            Id = unit.Id,
-            MacAddress = unit.MacAddress,
-            UnitName = unit.UnitName,
-            Location = unit.Location
-        });
+        var name = dto.UnitName is null ? unit.UnitName : string.IsNullOrWhiteSpace(dto.UnitName) ? null : dto.UnitName.Trim();
+        var location = dto.Location is null ? unit.Location : string.IsNullOrWhiteSpace(dto.Location) ? null : dto.Location.Trim();
+        var updated = await UnitAccess.Scope(_db, actor).Where(u => u.Id == unitId)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(u => u.UnitName, name).SetProperty(u => u.Location, location));
+        return updated == 1 ? NoContent() : NotFound("Unit not found.");
     }
 
-    private async Task<Account?> GetCurrentAccountAsync()
-    {
-        if (!User.Identity?.IsAuthenticated ?? true) return null;
-        var accountId = GetAccountId();
-        if (accountId == null) return null;
+    private Task<Account?> GetCurrentAccountAsync() => UnitAccess.CurrentAccountAsync(_db, User);
 
-        return await _db.Accounts.AsNoTracking().FirstOrDefaultAsync(a => a.Id == accountId.Value);
-    }
-
-    private IQueryable<Unit>? GetAccessibleUnitsQuery(Account? account)
-    {
-        if (account == null) return null;
-
-        if (account.Role == AccountRole.Admin && User.IsInRole(nameof(AccountRole.Admin)))
-            return _db.Units.AsQueryable();
-
-        if (account.Role == AccountRole.Dealer)
-        {
-            var dealerId = account.DealerId;
-            if (dealerId == null)
-                return _db.Units.Where(u => u.AccountId == account.Id);
-
-            var dealerAccounts = _db.Accounts.Where(a => a.DealerId == dealerId).Select(a => (Guid?)a.Id);
-            var dealerCustomers = _db.Customers.Where(c => c.DealerId == dealerId).Select(c => (Guid?)c.Id);
-
-            return _db.Units.Where(u =>
-                (u.AccountId != Guid.Empty && dealerAccounts.Contains(u.AccountId))
-                || (u.CustomerId.HasValue && dealerCustomers.Contains(u.CustomerId))
-                || u.AccountId == account.Id
-            );
-        }
-
-        if (account.Role == AccountRole.Customer)
-        {
-            var custId = account.CustomerId;
-            return _db.Units.Where(u =>
-                u.AccountId == account.Id
-                || (custId.HasValue && u.CustomerId.HasValue && u.CustomerId == custId)
-            );
-        }
-
-        return _db.Units.Where(u => u.AccountId == account.Id);
-    }
-
-    private Guid? GetAccountId()
-    {
-        var idClaim = User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value
-                      ?? User.FindFirst("sub")?.Value;
-        if (string.IsNullOrWhiteSpace(idClaim)) return null;
-        return Guid.TryParse(idClaim, out var id) ? id : null;
-    }
-
-    private Guid? GetDealerId()
-    {
-        var dealerIdClaim = User.FindFirst("dealerId")?.Value;
-
-        if (!Guid.TryParse(dealerIdClaim, out var dealerId))
-            return null;
-
-        return dealerId;
-    }
+    private IQueryable<Unit>? GetAccessibleUnitsQuery(Account? account) =>
+        account is null ? null : UnitAccess.Scope(_db, account);
 }

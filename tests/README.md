@@ -1,6 +1,6 @@
 # Nimatic automated checks
 
-These six .NET 10 console test projects preserve the MQTT R8.1.9 regression
+These .NET 10 console test projects preserve the MQTT R8.1.9 regression
 checks. They use the actual backend/frontend projects and return a non-zero
 exit code on failure. They are executable checks, not xUnit/MSTest projects:
 Visual Studio Test Explorer and `dotnet test` do not discover them.
@@ -52,10 +52,49 @@ Never deploy this Compose file or broker configuration.
 |---|---|
 | Parser | Legacy/new MQTT JSON validation, device identification, optional fields |
 | Telemetry | Measurement/state mapping, stale reports, configuration retention |
-| Frontend | Blazor component HTML rendering, telemetry display, mocked HTTP |
+| Frontend | Blazor component HTML rendering, telemetry and dashboard ownership display, dealer/salesperson management states, role-specific HTTP methods/payloads, login routing, admin target filtering |
 | Database | Migration from the pre-telemetry schema, actual PostgreSQL JSONB and ingestion, deletion |
-| Api | Real HTTP endpoints with synthetic test authentication; scoped access and frontend DTO compatibility |
-| EndToEnd | Real Mosquitto, MQTT ingestion, PostgreSQL, JWT login, HTTP and SignalR |
+| Ownership | Migration of legacy dealer/customer links, unresolved ownership, salesperson relation and non-destructive account removal |
+| Api | Real HTTP endpoints with synthetic test authentication; four-role access, cross-dealer isolation, stale claims, safe assignments and inventory returns, salesperson creation, concurrent email checks, responsibility changes, frontend DTO compatibility, scoped ownership display and legacy/conflicting links |
+| EndToEnd | Real Mosquitto, MQTT ingestion, PostgreSQL, JWT login, salesperson password change and assignment/revocation, ownership display, HTTP and scoped SignalR notifications |
 
 The final browser interaction is a separate manual acceptance test. These
 checks do not prove the entire system is production-ready.
+
+## Manual browser acceptance (optional isolated preview)
+
+Start the dedicated loopback test containers first. In a PowerShell terminal
+at the repository root, run:
+
+```powershell
+$env:NIMATIC_TEST_DB_PASSWORD = Read-Host "Local test database password"
+dotnet run --project tests/Nimatic.EndToEnd.Checks --no-launch-profile -- --browser-preview
+```
+
+The `BROWSER_PREVIEW` JSON line provides the randomly allocated API URL,
+control directory, synthetic login credentials, and two inventory MACs. In a
+second terminal at the repository root, use the actual API URL printed above:
+
+```powershell
+$env:Backend__BaseUrl = Read-Host "Preview API URL"
+$env:DataProtection__KeysPath = Join-Path $env:TEMP ('nimatic-preview-keys-' + [guid]::NewGuid().ToString('N'))
+$env:ASPNETCORE_ENVIRONMENT = 'Development'
+$env:ASPNETCORE_URLS = 'http://127.0.0.1:55156'
+$env:Logging__EventLog__LogLevel__Default = 'None'
+dotnet run --project Frontend --no-launch-profile
+```
+
+Open `http://127.0.0.1:55156/login` in your own browser. As admin, allocate one
+inventory unit to the fixture dealer. As dealer, create a synthetic salesperson,
+assign responsibility and verify the other inventory unit is not visible. As
+seller, change the temporary password, log in again and assign the unit to a
+fixture customer. Verify the owner names on the dashboard for all roles. As
+customer, check the device is visible without technical management controls.
+To trigger a new measurement, create a file named `publish` inside the printed
+control directory. Finally remove the seller's responsibility as dealer and
+refresh the seller dashboard; the customer must retain the unit.
+
+Stop the frontend with Ctrl+C and create a file named `stop` in the printed
+control directory to end the backend gracefully and drop its unique test DB.
+The backend also stops automatically after 25 minutes. Do not run integration
+tests or other MQTT applications against the test broker while previewing.

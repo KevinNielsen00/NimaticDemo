@@ -1,0 +1,38 @@
+@page "/salesperson"
+@rendermode @(new InteractiveServerRenderMode(prerender: false))
+@inject ApiService Api
+@inject AuthService AuthService
+@inject NavigationManager Nav
+@inject AuthenticationStateProvider AuthStateProvider
+
+<h3 class="mb-3">Salesperson panel</h3>
+
+@if (loading)
+{
+    <p>Loading...</p>
+}
+else if (authorized)
+{
+    <UnitManagementPanel Role="AccountRole.Salesperson" InitialUnitId="UnitId" />
+}
+else
+{
+    <div class="alert alert-danger">Not authorized.</div>
+}
+
+@code {
+    [SupplyParameterFromQuery(Name = "unitId")] public Guid? UnitId { get; set; }
+    private bool loading = true, authorized;
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+        var token = await AuthService.GetTokenAsync();
+        if (string.IsNullOrWhiteSpace(token)) { Nav.NavigateTo("/login", forceLoad:true); return; }
+        if (OwnershipUi.RequiresPasswordChange(token)) { Nav.NavigateTo("/change-password", forceLoad:true); return; }
+        var state = await AuthStateProvider.GetAuthenticationStateAsync();
+        if (!state.User.IsInRole("Salesperson")) { Nav.NavigateTo("/dashboard", forceLoad:true); return; }
+        Api.SetToken(token);
+        authorized = true; loading = false;
+        StateHasChanged();
+    }
+}

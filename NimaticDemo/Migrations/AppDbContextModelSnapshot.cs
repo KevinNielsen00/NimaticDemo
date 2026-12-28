@@ -187,12 +187,18 @@ namespace Backend.Migrations
                     b.Property<Guid?>("CustomerId")
                         .HasColumnType("uuid");
 
+                    b.Property<Guid?>("DealerId")
+                        .HasColumnType("uuid");
+
                     b.Property<string>("Location")
                         .HasColumnType("text");
 
                     b.Property<string>("MacAddress")
                         .IsRequired()
                         .HasColumnType("text");
+
+                    b.Property<Guid?>("SalespersonAccountId")
+                        .HasColumnType("uuid");
 
                     b.Property<string>("UnitName")
                         .HasColumnType("text");
@@ -203,8 +209,12 @@ namespace Backend.Migrations
 
                     b.HasIndex("CustomerId");
 
+                    b.HasIndex("DealerId");
+
                     b.HasIndex("MacAddress")
                         .IsUnique();
+
+                    b.HasIndex("SalespersonAccountId");
 
                     b.ToTable("Units");
                 });
@@ -327,15 +337,29 @@ namespace Backend.Migrations
                     b.HasOne("Backend.Models.Account", "Account")
                         .WithMany("Units")
                         .HasForeignKey("AccountId")
-                        .OnDelete(DeleteBehavior.Cascade);
+                        .OnDelete(DeleteBehavior.SetNull);
 
                     b.HasOne("Backend.Models.Customer", "Customer")
                         .WithMany("Units")
                         .HasForeignKey("CustomerId");
 
+                    b.HasOne("Backend.Models.Dealer", "Dealer")
+                        .WithMany()
+                        .HasForeignKey("DealerId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("Backend.Models.Account", "SalespersonAccount")
+                        .WithMany()
+                        .HasForeignKey("SalespersonAccountId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
                     b.Navigation("Account");
 
                     b.Navigation("Customer");
+
+                    b.Navigation("Dealer");
+
+                    b.Navigation("SalespersonAccount");
                 });
 
             modelBuilder.Entity("Backend.Models.UnitDeviceState", b =>

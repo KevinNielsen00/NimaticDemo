@@ -34,7 +34,8 @@ public class TokenService
             new Claim(JwtRegisteredClaimNames.UniqueName, account.Name),
             new Claim(JwtRegisteredClaimNames.Email, account.Email),
             new Claim(ClaimTypes.NameIdentifier, account.Id.ToString()),
-            new Claim(ClaimTypes.Role, account.Role.ToString())
+            new Claim(ClaimTypes.Role, account.Role.ToString()),
+            new Claim("passwordResetRequired", account.PasswordResetRequired ? "true" : "false")
         };
 
         if (account.DealerId.HasValue)

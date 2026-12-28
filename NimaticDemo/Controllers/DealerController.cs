@@ -1,10 +1,12 @@
-﻿using Backend.Data;
+using Backend.Data;
 using Backend.DTOs.Admin;
+using Backend.DTOs.Units;
 using Backend.Models;
+using Backend.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
-using System.Security.Claims;
+using System.Text;
 
 namespace Backend.Controllers;
 
@@ -20,29 +22,27 @@ public class DealerController : ControllerBase
         _db = db;
     }
 
-    private Guid? GetDealerId()
+    private async Task<Guid?> GetDealerIdAsync()
     {
-        var claim = User.FindFirst("dealerId")?.Value;
-        if (string.IsNullOrWhiteSpace(claim)) return null;
-        return Guid.TryParse(claim, out var id) ? id : null;
+        var actor = await UnitAccess.CurrentAccountAsync(_db, User);
+        return actor?.Role == AccountRole.Dealer && actor.CustomerId is null ? actor.DealerId : null;
     }
-
     [HttpPost("customers")]
     public async Task<IActionResult> CreateCustomer([FromBody] CreateCustomerDto dto)
     {
-        var dealerId = GetDealerId();
+        var dealerId = await GetDealerIdAsync();
         if (dealerId == null) return Forbid();
 
         var customer = new Customer { Name = dto.Name, DealerId = dealerId.Value };
         _db.Customers.Add(customer);
         await _db.SaveChangesAsync();
-        return Ok(customer);
+        return Ok(new { customer.Id, customer.Name, customer.DealerId });
     }
 
     [HttpGet("customers")]
     public async Task<IActionResult> GetCustomers()
     {
-        var dealerId = GetDealerId();
+        var dealerId = await GetDealerIdAsync();
         if (dealerId == null) return Forbid();
 
         var customers = await _db.Customers
@@ -56,26 +56,28 @@ public class DealerController : ControllerBase
     [HttpPost("accounts")]
     public async Task<IActionResult> CreateCustomerAccount([FromBody] CreateAccountDto dto)
     {
-        var dealerId = GetDealerId();
+        var dealerId = await GetDealerIdAsync();
         if (dealerId == null) return Forbid();
 
-        var email = dto.Email.Trim().ToLower();
-        if (await _db.Accounts.AnyAsync(a => a.Email == email))
+        var email = dto.Email.Trim().ToLowerInvariant();
+        await using var transaction = await AccountCreationGuard.BeginAsync(_db);
+        if (await AccountCreationGuard.EmailExistsAsync(_db, email))
             return BadRequest("Email already exists.");
 
-        if (dto.CustomerId.HasValue)
-        {
-            var cust = await _db.Customers.FindAsync(dto.CustomerId.Value);
-            if (cust == null || cust.DealerId != dealerId.Value)
-                return BadRequest("Invalid CustomerId for this dealer.");
-        }
+        if (dto.Role != AccountRole.Customer)
+            return BadRequest("Only customer accounts may be created here.");
 
+        if (dto.CustomerId is not Guid requestedCustomer)
+            return BadRequest("A valid customer in this dealer is required.");
+        var customer = await _db.Customers.FindAsync(requestedCustomer);
+        if (customer is null || customer.DealerId != dealerId.Value)
+            return BadRequest("A valid customer in this dealer is required.");
         var account = new Account
         {
             Name = dto.Name,
             Email = email,
             PasswordHash = BCrypt.Net.BCrypt.HashPassword(dto.TempPassword),
-            Role = dto.Role == AccountRole.Admin ? AccountRole.Customer : dto.Role,
+            Role = AccountRole.Customer,
             DealerId = dealerId,
             CustomerId = dto.CustomerId,
             PasswordResetRequired = true
@@ -83,18 +85,114 @@ public class DealerController : ControllerBase
 
         _db.Accounts.Add(account);
         await _db.SaveChangesAsync();
-        return Ok(new { account.Id, account.Email, account.Role, account.PasswordResetRequired });
+        await transaction.CommitAsync();
+        return Ok(new { account.Id, account.Email, Role = account.Role.ToString(), account.PasswordResetRequired });
+    }
+
+    [HttpPost("salespersons")]
+    public async Task<IActionResult> CreateSalesperson([FromBody] CreateSalespersonDto dto)
+    {
+        var dealerId = await GetDealerIdAsync();
+        if (dealerId is null) return Forbid();
+
+        if (string.IsNullOrWhiteSpace(dto.Name) || string.IsNullOrWhiteSpace(dto.TempPassword) ||
+            Encoding.UTF8.GetByteCount(dto.TempPassword) > 72 || dto.TempPassword.Contains('\0'))
+            return BadRequest("A name and a valid temporary password of 8 to 72 UTF-8 bytes are required.");
+
+        var email = dto.Email.Trim().ToLowerInvariant();
+        // The dealer and role are derived from the authenticated account, never the request.
+        await using var transaction = await AccountCreationGuard.BeginAsync(_db);
+        if (await AccountCreationGuard.EmailExistsAsync(_db, email))
+            return Conflict("Email already exists.");
+
+        var account = new Account
+        {
+            Name = dto.Name.Trim(), Email = email,
+            PasswordHash = BCrypt.Net.BCrypt.HashPassword(dto.TempPassword),
+            Role = AccountRole.Salesperson, DealerId = dealerId,
+            CustomerId = null, PasswordResetRequired = true
+        };
+        _db.Accounts.Add(account);
+        await _db.SaveChangesAsync();
+        await transaction.CommitAsync();
+
+        return StatusCode(201, new { account.Id, account.Name, account.Email,
+            Role = account.Role.ToString(), account.DealerId, account.PasswordResetRequired });
+    }
+
+    private IQueryable<Account> Salespersons(Guid dealerId) => _db.Accounts
+        .Where(a => a.Role == AccountRole.Salesperson && a.DealerId == dealerId && a.CustomerId == null);
+
+    [HttpGet("salespersons")]
+    public async Task<IActionResult> GetSalespersons()
+    {
+        var actor = await UnitAccess.CurrentAccountAsync(_db, User);
+        if (actor?.Role != AccountRole.Dealer || actor.DealerId is not Guid dealerId || actor.CustomerId != null)
+            return Forbid();
+
+        var units = UnitAccess.Scope(_db, actor);
+        var salespersons = await Salespersons(dealerId)
+            .OrderBy(a => a.Name).ThenBy(a => a.Id)
+            .Select(a => new { a.Id, a.Name, a.Email, a.PasswordResetRequired,
+                AssignedUnitCount = units.Count(u => u.SalespersonAccountId == a.Id) })
+            .ToListAsync();
+        return Ok(salespersons);
+    }
+
+    [HttpGet("salespersons/{salespersonId:guid}/units")]
+    public async Task<IActionResult> GetSalespersonUnits(Guid salespersonId)
+    {
+        var actor = await UnitAccess.CurrentAccountAsync(_db, User);
+        if (actor?.Role != AccountRole.Dealer || actor.DealerId is not Guid dealerId || actor.CustomerId != null)
+            return Forbid();
+        if (!await Salespersons(dealerId).AnyAsync(a => a.Id == salespersonId))
+            return NotFound("Salesperson not found.");
+
+        var query = UnitAccess.Scope(_db, actor)
+            .Where(u => u.SalespersonAccountId == salespersonId)
+            .OrderBy(u => u.UnitName).ThenBy(u => u.Id);
+        var units = await UnitOwnershipProjection.ReadAsync(query, actor.Role);
+        return Ok(units);
+    }
+
+    [HttpPut("units/{unitId:guid}/salesperson")]
+    public async Task<IActionResult> SetSalesperson(Guid unitId, [FromBody] AssignSalespersonDto dto)
+    {
+        var actor = await UnitAccess.CurrentAccountAsync(_db, User);
+        if (actor?.Role != AccountRole.Dealer || actor.DealerId is not Guid dealerId || actor.CustomerId != null)
+            return Forbid();
+
+        var scope = UnitAccess.Scope(_db, actor);
+        var unit = await scope.AsNoTracking().SingleOrDefaultAsync(u => u.Id == unitId);
+        if (unit is null) return NotFound("Unit not found.");
+
+        var sellerId = dto.SalespersonAccountId;
+        var eligible = Salespersons(dealerId);
+        if (sellerId.HasValue && !await eligible.AnyAsync(a => a.Id == sellerId))
+            return NotFound("Salesperson not found.");
+
+        // Recheck dealer ownership, previous responsibility and target eligibility
+        // in the actual update, so a concurrent transfer cannot be overwritten.
+        var updated = await scope.Where(u => u.Id == unitId &&
+                u.SalespersonAccountId == unit.SalespersonAccountId &&
+                (!sellerId.HasValue || eligible.Any(a => a.Id == sellerId)))
+            .ExecuteUpdateAsync(setters => setters.SetProperty(u => u.SalespersonAccountId, sellerId));
+
+        return updated == 1 ? NoContent() : Conflict("Unit responsibility changed. Refresh and retry.");
     }
 
     [HttpGet("accounts")]
     public async Task<IActionResult> GetAccounts()
     {
-        var dealerId = GetDealerId();
+        var dealerId = await GetDealerIdAsync();
         if (dealerId == null) return Forbid();
 
         var accounts = await _db.Accounts
-            .Where(a => (a.DealerId.HasValue && a.DealerId.Value == dealerId.Value) ||
-                        (a.CustomerId.HasValue && _db.Customers.Any(c => c.Id == a.CustomerId && c.DealerId == dealerId.Value)))
+            .Where(a => ((a.Role == AccountRole.Dealer || a.Role == AccountRole.Salesperson) &&
+                         a.DealerId == dealerId && a.CustomerId == null) ||
+                        (a.Role == AccountRole.Customer && a.CustomerId.HasValue &&
+                         (a.DealerId == null || a.DealerId == dealerId) &&
+                         _db.Customers.Any(c => c.Id == a.CustomerId && c.DealerId == dealerId)))
             .Select(a => new { a.Id, a.Email, a.Name, a.Role, a.DealerId, a.CustomerId })
             .ToListAsync();
 
@@ -104,54 +202,9 @@ public class DealerController : ControllerBase
     [HttpPost("units/assign")]
     public async Task<IActionResult> AssignUnit([FromBody] AssignUnitDto dto)
     {
-        if (dto == null || string.IsNullOrWhiteSpace(dto.MacAddress))
-            return BadRequest("MacAddress is required.");
-
-        var dealerId = GetDealerId();
-        if (dealerId == null) return Forbid();
-
-        var account = await _db.Accounts.FindAsync(dto.AccountId);
-        if (account == null) return BadRequest("Account not found.");
-
-        // ensure the account belongs to this dealer
-        var accountBelongsToDealer = (account.DealerId.HasValue && account.DealerId == dealerId)
-                                      || (account.CustomerId.HasValue && _db.Customers.Any(c => c.Id == account.CustomerId && c.DealerId == dealerId))
-                                      || account.Id == account.Id && account.DealerId == dealerId; // defensive
-
-        if (!accountBelongsToDealer)
-            return Forbid();
-
-        var mac = dto.MacAddress.Trim().ToUpperInvariant();
-
-        // require unit exists
-        var unit = await _db.Units.FirstOrDefaultAsync(u => u.MacAddress.ToUpper() == mac);
-        if (unit == null)
-            return NotFound("Unit not found. Register the device before assigning it.");
-
-        if (unit.AccountId == account.Id)
-            return Conflict("Unit is already assigned to this account.");
-
-        // assign/reassign
-        unit.AccountId = account.Id;
-        unit.CustomerId = account.CustomerId;
-        if (!string.IsNullOrWhiteSpace(dto.UnitName)) unit.UnitName = dto.UnitName.Trim();
-        if (!string.IsNullOrWhiteSpace(dto.Location)) unit.Location = dto.Location.Trim();
-        unit.CreatedAt = unit.CreatedAt == default ? DateTime.UtcNow : unit.CreatedAt;
-
-        _db.Units.Update(unit);
-        await _db.SaveChangesAsync();
-
-        var result = new Backend.DTOs.Units.UnitDto
-        {
-            Id = unit.Id,
-            MacAddress = unit.MacAddress,
-            UnitName = unit.UnitName,
-            Location = unit.Location,
-            AccountId = unit.AccountId,
-            CustomerId = unit.CustomerId,
-            CreatedAt = unit.CreatedAt
-        };
-
-        return Ok(result);
+        var actor = await UnitAccess.CurrentAccountAsync(_db, User);
+        if (actor?.Role != AccountRole.Dealer || actor.DealerId is null || actor.CustomerId != null) return Forbid();
+        var result = await UnitAssignmentService.AssignAsync(_db, actor, dto);
+        return StatusCode(result.StatusCode, (object?)result.Unit ?? result.Message);
     }
 }

@@ -7,9 +7,18 @@ public class Unit
     public Guid? AccountId { get; set; }
     public Account? Account { get; set; }
 
-    // new: optional link to customer
+    // Organization that owns the unit. Null means Nimatic inventory or
+    // a legacy assignment that must be reviewed before granting access.
+    public Guid? DealerId { get; set; }
+    public Dealer? Dealer { get; set; }
+
+    // Optional customer within the owning dealer.
     public Guid? CustomerId { get; set; }
     public Customer? Customer { get; set; }
+
+    // Responsibility is independent of dealer/customer ownership.
+    public Guid? SalespersonAccountId { get; set; }
+    public Account? SalespersonAccount { get; set; }
 
     public string MacAddress { get; set; } = string.Empty;
     public string? UnitName { get; set; }

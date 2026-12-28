@@ -1,0 +1,287 @@
+@inject ApiService Api
+
+@if (Role is not (AccountRole.Dealer or AccountRole.Salesperson))
+{
+    <div class="alert alert-danger">Not authorized.</div>
+}
+else
+{
+    <div class="d-flex align-items-center justify-content-between gap-2 mb-3">
+        <h4 class="mb-0">@(IsDealer ? "Salespersons & units" : "My assigned units")</h4>
+        <button class="btn btn-outline-secondary btn-sm" @onclick="RefreshAsync" disabled="@Busy">Refresh</button>
+    </div>
+    @if (!string.IsNullOrEmpty(message))
+    {
+        <div class="alert @(failed ? "alert-danger" : "alert-success")" role="status">@message</div>
+    }
+    @if (loading)
+    {
+        <p>Loading units...</p>
+    }
+    else if (loaded)
+    {
+        @if (IsDealer)
+        {
+            <div class="row g-3 mb-3">
+                <div class="col-lg-5">
+                    <div class="card h-100">
+                        <div class="card-header">Create salesperson</div>
+                        <div class="card-body">
+                            <EditForm Model="createSeller" OnValidSubmit="CreateSalespersonAsync">
+                                <DataAnnotationsValidator />
+                                <fieldset disabled="@Busy">
+                                    <div class="mb-2"><label class="form-label" for="seller-name">Name</label><InputText id="seller-name" class="form-control" @bind-Value="createSeller.Name" /></div>
+                                    <div class="mb-2"><label class="form-label" for="seller-email">Email</label><InputText id="seller-email" type="email" class="form-control" @bind-Value="createSeller.Email" /></div>
+                                    <div class="mb-2"><label class="form-label" for="seller-password">Temporary password</label><InputText id="seller-password" type="password" autocomplete="new-password" class="form-control" @bind-Value="createSeller.TempPassword" /></div>
+                                    <ValidationSummary />
+                                    <div class="form-text mb-2">The salesperson must change this password at first login.</div>
+                                    <button type="submit" class="btn btn-primary" disabled="@Busy">Create salesperson</button>
+                                </fieldset>
+                            </EditForm>
+                        </div>
+                    </div>
+                </div>
+                <div class="col-lg-7">
+                    <div class="card h-100">
+                        <div class="card-header">Your salespersons (@salespersons.Count)</div>
+                        <div class="card-body">
+                            @if (salespersons.Count == 0)
+                            {
+                                <p class="mb-0 text-body-secondary">No salespersons yet.</p>
+                            }
+                            else
+                            {
+                                <div class="table-responsive">
+                                    <table class="table table-sm align-middle mb-0">
+                                        <thead><tr><th>Name</th><th>Units</th><th></th></tr></thead>
+                                        <tbody>
+                                        @foreach (var seller in salespersons)
+                                        {
+                                            <tr @key="seller.Id">
+                                                <td><div class="fw-semibold">@seller.Name</div><div class="small text-body-secondary text-break">@seller.Email</div>
+                                                    @if (seller.PasswordResetRequired) { <span class="badge bg-secondary">Password change pending</span> }
+                                                </td>
+                                                <td>@seller.AssignedUnitCount</td>
+                                                <td class="text-end"><button class="btn btn-outline-primary btn-sm" disabled="@Busy" @onclick="() => FilterBySeller(seller.Id)">View units</button></td>
+                                            </tr>
+                                        }
+                                        </tbody>
+                                    </table>
+                                </div>
+                            }
+                        </div>
+                    </div>
+                </div>
+            </div>
+        }
+
+        <div class="card mb-3">
+            <div class="card-header d-flex flex-wrap align-items-center justify-content-between gap-2">
+                <span>Units (@units.Count)</span>
+                @if (IsDealer)
+                {
+                    <select class="form-select form-select-sm w-auto" aria-label="Filter by salesperson" @bind="sellerFilter" @bind:after="FilterChanged" disabled="@Busy">
+                        <option value="">All units</option><option value="unassigned">No salesperson</option>
+                        @foreach (var seller in salespersons) { <option value="@seller.Id">@seller.Name</option> }
+                    </select>
+                }
+            </div>
+            <div class="card-body">
+                @if (!VisibleUnits.Any())
+                {
+                    <p class="mb-0 text-body-secondary">No units found.</p>
+                }
+                else
+                {
+                    <div class="table-responsive">
+                        <table class="table table-hover align-middle mb-0">
+                            <thead><tr><th>Unit</th><th>Customer</th>@if (IsDealer) { <th>Salesperson</th> }<th></th></tr></thead>
+                            <tbody>
+                            @foreach (var item in VisibleUnits)
+                            {
+                                <tr @key="item.Id" class="@(selectedId == item.Id ? "table-active" : "")">
+                                    <td><a href="@($"/unit/{item.Id}")" class="fw-semibold">@OwnershipUi.UnitLabel(item)</a>
+                                        @if (item.OwnershipStatus == "ReviewRequired") { <span class="badge bg-warning text-dark">Needs review</span> }
+                                        else if (item.OwnershipStatus == "DealerStock") { <span class="badge bg-secondary">Dealer Stock</span> }
+                                    </td>
+                                    <td>@(item.CustomerName ?? (item.OwnershipStatus == "ReviewRequired" ? "Not verified" : "Unassigned"))</td>
+                                    @if (IsDealer) { <td>@(item.SalespersonName ?? (item.OwnershipStatus == "ReviewRequired" ? "Not verified" : "Unassigned"))</td> }
+                                    <td class="text-end"><button class="btn btn-outline-primary btn-sm" disabled="@Busy" @onclick="() => SelectUnit(item.Id)">Manage</button></td>
+                                </tr>
+                            }
+                            </tbody>
+                        </table>
+                    </div>
+                }
+            </div>
+        </div>
+        @if (Selected is { } unit)
+        {
+            <div class="card mb-3">
+                <div class="card-header">Manage @OwnershipUi.UnitLabel(unit)</div>
+                <div class="card-body">
+                    <UnitOwnershipSummary Unit="unit" />
+                    <fieldset disabled="@Busy">
+                        <div class="row g-3">
+                            <div class="col-lg-4">
+                                <label class="form-label" for="manage-name">Unit name</label>
+                                <input id="manage-name" class="form-control mb-2" @bind="editName" />
+                                <label class="form-label" for="manage-location">Location</label>
+                                <input id="manage-location" class="form-control mb-2" @bind="editLocation" />
+                                <button class="btn btn-primary" @onclick="SaveDetailsAsync">Save details</button>
+                            </div>
+                            <div class="col-lg-4">
+                                <label class="form-label" for="manage-customer">Assign to customer</label>
+                                <select id="manage-customer" class="form-select mb-2" @bind="customerTarget">
+                                    <option value="">-- choose customer account --</option>
+                                    @foreach (var customer in destinations) { <option value="@customer.Id">@customer.CustomerName — @customer.Name</option> }
+                                </select>
+                                <p class="form-text">Changing the customer removes the previous customer's access. The salesperson remains responsible.</p>
+                                <button class="btn btn-primary" disabled="@(!customerTarget.HasValue || customerTarget == unit.AccountId)" @onclick="AssignCustomerAsync">Assign customer</button>
+                            </div>
+                            @if (IsDealer)
+                            {
+                                <div class="col-lg-4">
+                                    <label class="form-label" for="manage-seller">Responsible salesperson</label>
+                                    <select id="manage-seller" class="form-select mb-2" @bind="sellerTarget">
+                                        <option value="">Unassigned</option>
+                                        @foreach (var seller in salespersons) { <option value="@seller.Id">@seller.Name</option> }
+                                    </select>
+                                    <p class="form-text">Removing or replacing a salesperson does not change the customer or measurements.</p>
+                                    <button class="btn btn-primary" disabled="@(sellerTarget == unit.SalespersonAccountId && unit.OwnershipStatus != "ReviewRequired")" @onclick="SaveResponsibilityAsync">Save responsibility</button>
+                                </div>
+                            }
+                        </div>
+                    </fieldset>
+                </div>
+            </div>
+        }
+    }
+}
+
+@code {
+    [Parameter, EditorRequired] public AccountRole Role { get; set; }
+    [Parameter] public int RefreshVersion { get; set; }
+    [Parameter] public Guid? InitialUnitId { get; set; }
+    private bool IsDealer => Role == AccountRole.Dealer;
+    private List<UnitDto> units = [];
+    private List<SalespersonDto> salespersons = [];
+    private List<CustomerAccountOption> destinations = [];
+    private CreateSalespersonDto createSeller = new();
+    private bool loading, loaded, saving, failed;
+    private bool pendingRefresh;
+    private bool Busy => loading || saving;
+    private string? message;
+    private int? lastVersion;
+    private string sellerFilter = "";
+    private Guid? selectedId, customerTarget, sellerTarget;
+    private string editName = "", editLocation = "";
+    private UnitDto? Selected => units.FirstOrDefault(u => u.Id == selectedId);
+    private IEnumerable<UnitDto> VisibleUnits => units.Where(u => !IsDealer || string.IsNullOrEmpty(sellerFilter) ||
+        (sellerFilter == "unassigned" ? u.SalespersonAccountId == null : Guid.TryParse(sellerFilter, out var id) && u.SalespersonAccountId == id));
+
+    protected override async Task OnParametersSetAsync()
+    {
+        if (lastVersion == RefreshVersion) return;
+        if (lastVersion is null) selectedId = InitialUnitId;
+        lastVersion = RefreshVersion;
+        if (Busy) { pendingRefresh = true; return; }
+        await RefreshAsync();
+    }
+
+    private async Task RefreshAsync()
+    {
+        if (Busy || Role is not (AccountRole.Dealer or AccountRole.Salesperson)) return;
+        message = null;
+        await ReloadAsync();
+        if (pendingRefresh) { pendingRefresh = false; await ReloadAsync(); }
+    }
+
+    private async Task ReloadAsync()
+    {
+        loading = true;
+        try
+        {
+            units = (await Api.GetUnitsAsync()).OrderBy(OwnershipUi.UnitLabel).ToList();
+            if (IsDealer)
+            {
+                salespersons = await Api.GetSalespersonsAsync();
+                var customers = await Api.GetCustomersAsync(asDealer:true);
+                var accounts = await Api.GetAccountsAsync(asDealer:true);
+                destinations = (from account in accounts where account.Role == AccountRole.Customer
+                    join customer in customers on account.CustomerId equals (Guid?)customer.Id
+                    orderby customer.Name, account.Name
+                    select new CustomerAccountOption { Id=account.Id, Name=account.Name, CustomerId=customer.Id, CustomerName=customer.Name }).ToList();
+            }
+            else
+            {
+                salespersons.Clear();
+                destinations = await Api.GetSalespersonCustomerAccountsAsync();
+            }
+            loaded = true;
+            if (!VisibleUnits.Any(u => u.Id == selectedId)) selectedId = null;
+            ResetSelectedFields();
+        }
+        catch (Exception ex)
+        {
+            loaded = false; units.Clear(); salespersons.Clear(); destinations.Clear(); selectedId = null;
+            failed = true; message = OwnershipUi.ErrorMessage(ex);
+        }
+        finally { loading = false; }
+    }
+
+    private void FilterBySeller(Guid id) { sellerFilter = id.ToString(); FilterChanged(); }
+    private void FilterChanged() { if (!VisibleUnits.Any(u => u.Id == selectedId)) { selectedId = null; ResetSelectedFields(); } }
+    private void SelectUnit(Guid id) { if (Busy || !VisibleUnits.Any(u => u.Id == id)) return; selectedId = id; ResetSelectedFields(); }
+    private void ResetSelectedFields()
+    {
+        var unit = Selected;
+        editName = unit?.UnitName ?? ""; editLocation = unit?.Location ?? "";
+        customerTarget = null;
+        sellerTarget = unit?.SalespersonAccountId;
+    }
+
+    private async Task RunMutation(Func<Task> action, string success)
+    {
+        if (Busy || !loaded) return;
+        saving = true; message = null;
+        try
+        {
+            await action();
+            failed = false; message = success;
+            await ReloadAsync();
+        }
+        catch (Exception ex)
+        {
+            failed = true; message = OwnershipUi.ErrorMessage(ex);
+            if (ex is HttpRequestException http && http.StatusCode is System.Net.HttpStatusCode.NotFound or
+                System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.Conflict)
+                await ReloadAsync();
+        }
+        finally
+        {
+            saving = false;
+            if (pendingRefresh) { pendingRefresh = false; await ReloadAsync(); }
+        }
+    }
+
+    private Task CreateSalespersonAsync() => !IsDealer ? Task.CompletedTask : RunMutation(async () =>
+    {
+        await Api.CreateSalespersonAsync(createSeller);
+        createSeller = new();
+    }, "Salesperson created.");
+
+    private Task SaveDetailsAsync() => Selected is not { } unit ? Task.CompletedTask : RunMutation(
+        () => Api.UpdateUnitDetailsAsync(unit.Id, new() { UnitName=editName, Location=editLocation }), "Unit details saved.");
+
+    private Task AssignCustomerAsync() => Selected is not { } unit || customerTarget is not Guid customer ||
+        !destinations.Any(c => c.Id == customer) || unit.AccountId == customer ? Task.CompletedTask : RunMutation(async () =>
+        {
+            var dto = new AssignUnitDto { MacAddress=unit.MacAddress, AccountId=customer };
+            if (IsDealer) await Api.AssignUnitAsync(dto, asDealer:true); else await Api.AssignUnitAsSalespersonAsync(dto);
+        }, "Customer assignment saved.");
+
+    private Task SaveResponsibilityAsync() => !IsDealer || Selected is not { } unit ||
+        (sellerTarget.HasValue && !salespersons.Any(s => s.Id == sellerTarget)) ? Task.CompletedTask : RunMutation(
+        () => Api.SetUnitSalespersonAsync(unit.Id, sellerTarget), "Salesperson responsibility saved.");
+}

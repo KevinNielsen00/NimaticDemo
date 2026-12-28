@@ -1,0 +1,41 @@
+@if (Unit.OwnershipStatus == "InInventory")
+{
+    <div class="mb-2"><span class="badge bg-secondary">In Inventory</span></div>
+}
+else if (Unit.OwnershipStatus is "DealerStock" or "CustomerAssigned" or "ReviewRequired")
+{
+    @if (Unit.OwnershipStatus == "ReviewRequired")
+    {
+        <div class="mb-2"><span class="badge bg-warning text-dark">Ownership needs review</span></div>
+    }
+    else if (Unit.OwnershipStatus == "DealerStock")
+    {
+        <div class="mb-2"><span class="badge bg-secondary">Dealer Stock</span></div>
+    }
+    <dl class="small mb-2">
+        <div class="d-flex justify-content-between gap-2">
+            <dt class="fw-normal text-body-secondary">Dealer</dt>
+            <dd class="mb-1 text-end text-break">@Display(Unit.DealerName, Unit.DealerId)</dd>
+        </div>
+        <div class="d-flex justify-content-between gap-2">
+            <dt class="fw-normal text-body-secondary">Salesperson</dt>
+            <dd class="mb-1 text-end text-break">@Display(Unit.SalespersonName, Unit.SalespersonAccountId)</dd>
+        </div>
+        <div class="d-flex justify-content-between gap-2">
+            <dt class="fw-normal text-body-secondary">Customer</dt>
+            <dd class="mb-1 text-end text-break">@Display(Unit.CustomerName, Unit.CustomerId, Unit.OwnershipStatus == "CustomerAssigned")</dd>
+        </div>
+    </dl>
+}
+else
+{
+    <div class="small text-body-secondary mb-2">Ownership information unavailable</div>
+}
+
+@code {
+    [Parameter, EditorRequired] public UnitDto Unit { get; set; } = new();
+
+    private string Display(string? name, Guid? id, bool assigned = false) => !string.IsNullOrWhiteSpace(name) ? name :
+        Unit.OwnershipStatus == "ReviewRequired" ? "Not verified" :
+        id.HasValue || assigned ? "Not specified" : "Unassigned";
+}

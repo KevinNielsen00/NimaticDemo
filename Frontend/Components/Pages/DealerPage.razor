@@ -1,254 +1,121 @@
-﻿@page "/dealer"
+@page "/dealer"
 @rendermode @(new InteractiveServerRenderMode(prerender: false))
-@using Frontend.Models
-@inject Frontend.Services.ApiService Api
-@inject Frontend.Services.AuthService AuthService
+@inject ApiService Api
+@inject AuthService AuthService
 @inject NavigationManager Nav
 @inject AuthenticationStateProvider AuthStateProvider
 
-<h3>Dealer panel</h3>
+<h3 class="mb-3">Dealer panel</h3>
 
 @if (loading)
 {
-    <div class="d-flex align-items-center">
-        <div class="spinner-border text-primary me-2" role="status"></div>
-        <span>Loading...</span>
-    </div>
+    <p>Loading...</p>
 }
-else if (!isAuthorized)
+else if (!authorized)
 {
-    <div class="alert alert-danger">Not authorized. Redirecting...</div>
+    <div class="alert alert-danger">Not authorized.</div>
 }
 else
 {
-        <div class="col-md-6">
-            <div class="card">
-                <div class="card-header">Create Customer Account</div>
+    @if (!string.IsNullOrEmpty(message))
+    {
+        <div class="alert @(failed ? "alert-danger" : "alert-success")" role="status">@message</div>
+    }
+    <div class="row g-3 mb-4">
+        <div class="col-lg-5">
+            <div class="card h-100">
+                <div class="card-header">Create customer</div>
                 <div class="card-body">
-                    <EditForm Model="createAccountModel" OnValidSubmit="HandleCreateAccount">
-                        <div class="mb-2">
-                            <label class="form-label">Customer</label>
-                            <select class="form-select" @bind="SelectedCustomerIdForAccount">
-                                <option value="">-- choose customer --</option>
-                                @foreach (var c in customers)
-                                {
-                                    <option value="@c.Id">@c.Name</option>
-                                }
-                                }
-                            </select>
-                        </div>
-
-                        <div class="mb-2">
-                            <InputText class="form-control" @bind-Value="createAccountModel.Name" placeholder="Account name" />
-                        </div>
-
-                        <div class="mb-2">
-                            <InputText class="form-control" @bind-Value="createAccountModel.Email" placeholder="Email" />
-                        </div>
-
-                        <div class="mb-2">
-                            <InputText class="form-control" @bind-Value="createAccountModel.TempPassword" placeholder="Temp password" />
-                        </div>
-
-                        <div class="mt-2">
-                            <button class="btn btn-primary" disabled="@isProcessingAccount">
-                                @if (isProcessingAccount)
-                                {
-                                    <span class="spinner-border spinner-border-sm me-2" role="status"></span>
-                                    <span>Creating...</span>
-                                }
-                                else
-                                {
-                                    <span>Create Account</span>
-                                }
-                            </button>
-                            @if (!string.IsNullOrWhiteSpace(accountMsg))
-                            {
-                                <div class="mt-2 text-muted">@accountMsg</div>
-                            }
-                        </div>
-                    </EditForm>
-                    <div class="form-text mt-2">Dealer can only create Customer accounts for their customers.</div>
+                    <label class="form-label" for="customer-name">Customer organization</label>
+                    <input id="customer-name" class="form-control mb-2" @bind="customerName" disabled="@busy" />
+                    <button class="btn btn-primary" @onclick="CreateCustomerAsync" disabled="@(busy || string.IsNullOrWhiteSpace(customerName))">Create customer</button>
                 </div>
             </div>
         </div>
-
-        <div class="col-12">
-            <div class="card">
-                <div class="card-header">Assign Unit to Customer</div>
+        <div class="col-lg-7">
+            <div class="card h-100">
+                <div class="card-header">Create customer account</div>
                 <div class="card-body">
-                    <div class="row g-2 align-items-end">
-                        <div class="col-md-5">
-                            <label class="form-label">Customer Account</label>
-                            <select class="form-select" @bind="assignAccountId">
-                                <option value="">-- choose customer account --</option>
-                                @foreach (var a in accounts)
-                                {
-                                    <option value="@a.Id">@a.Email (@a.Name)</option>
-                                }
-                            </select>
+                    <fieldset disabled="@busy">
+                        <label class="form-label" for="customer-org">Customer</label>
+                        <select id="customer-org" class="form-select mb-2" @bind="account.CustomerId">
+                            <option value="">-- choose customer --</option>
+                            @foreach (var customer in customers) { <option value="@customer.Id">@customer.Name</option> }
+                        </select>
+                        <div class="row g-2">
+                            <div class="col-md-6"><label class="form-label" for="customer-account-name">Name</label><input id="customer-account-name" class="form-control" @bind="account.Name" /></div>
+                            <div class="col-md-6"><label class="form-label" for="customer-account-email">Email</label><input id="customer-account-email" type="email" class="form-control" @bind="account.Email" /></div>
+                            <div class="col-md-6"><label class="form-label" for="customer-account-password">Temporary password</label><input id="customer-account-password" type="password" autocomplete="new-password" class="form-control" @bind="account.TempPassword" /></div>
                         </div>
-
-                        <div class="col-md-3">
-                            <label class="form-label">MAC</label>
-                            <InputText class="form-control" @bind-Value="assignMac" />
-                        </div>
-
-                        <div class="col-md-2">
-                            <button class="btn btn-primary w-100" @onclick="AssignUnit" disabled="@isProcessingAssign">
-                                @if (isProcessingAssign)
-                                {
-                                    <span class="spinner-border spinner-border-sm me-2" role="status"></span>
-                                    <span>Assigning...</span>
-                                }
-                                else
-                                {
-                                    <span>Assign Unit</span>
-                                }
-                            </button>
-                        </div>
-                    </div>
-
-                    @if (!string.IsNullOrWhiteSpace(assignMsg))
-                    {
-                        <div class="mt-2 text-muted">@assignMsg</div>
-                    }
+                        <button class="btn btn-primary mt-3" @onclick="CreateCustomerAccountAsync" disabled="@(!CanCreateAccount || busy)">Create customer account</button>
+                    </fieldset>
                 </div>
             </div>
         </div>
+    </div>
+
+    <UnitManagementPanel Role="AccountRole.Dealer" RefreshVersion="refreshVersion" InitialUnitId="UnitId" />
 }
 
 @code {
-    List<CustomerDto> customers = new();
-    List<AccountDto> accounts = new();
-
-    CreateCustomerDto createCustomerModel = new();
-    CreateAccountDto createAccountModel = new() { Role = AccountRole.Customer };
-
-    bool loading = true;
-    bool isAuthorized = false;
-    bool checkedLoginState;
-    bool isProcessingCustomer = false;
-    bool isProcessingAccount = false;
-    bool isProcessingAssign = false;
-
-    string customerMsg = "";
-    string accountMsg = "";
-    string assignMsg = "";
-
-    Guid? SelectedCustomerIdForAccount
-    {
-        get => createAccountModel.CustomerId;
-        set
-        {
-            createAccountModel.CustomerId = value;
-        }
-    }
-
-    Guid? assignAccountId = null;
-    string assignMac = "";
+    [SupplyParameterFromQuery(Name = "unitId")] public Guid? UnitId { get; set; }
+    private bool loading = true, authorized, busy, failed;
+    private List<CustomerDto> customers = [];
+    private string customerName = "";
+    private CreateAccountDto account = new() { Role = AccountRole.Customer };
+    private string? message;
+    private int refreshVersion;
+    private bool CanCreateAccount => customers.Any(c => c.Id == account.CustomerId) &&
+        !string.IsNullOrWhiteSpace(account.Name) && new System.ComponentModel.DataAnnotations.EmailAddressAttribute().IsValid(account.Email) &&
+        !string.IsNullOrWhiteSpace(account.TempPassword) && !account.TempPassword.Contains('\0') &&
+        account.TempPassword.Length >= 8 && System.Text.Encoding.UTF8.GetByteCount(account.TempPassword) <= 72;
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
-        if (!firstRender || checkedLoginState) return;
-        checkedLoginState = true;
-
-        loading = true;
-        StateHasChanged();
-
-        var authState = await AuthStateProvider.GetAuthenticationStateAsync();
-        var user = authState.User;
-
-        if (user?.Identity?.IsAuthenticated != true)
-        {
-            Nav.NavigateTo("/login");
-            return;
-        }
-
-        if (!user.IsInRole("Dealer"))
-        {
-            Nav.NavigateTo("/dashboard");
-            return;
-        }
-
-        isAuthorized = true;
-
+        if (!firstRender) return;
         var token = await AuthService.GetTokenAsync();
+        if (string.IsNullOrWhiteSpace(token)) { Nav.NavigateTo("/login", forceLoad:true); return; }
+        if (OwnershipUi.RequiresPasswordChange(token)) { Nav.NavigateTo("/change-password", forceLoad:true); return; }
+        var state = await AuthStateProvider.GetAuthenticationStateAsync();
+        if (!state.User.IsInRole("Dealer")) { Nav.NavigateTo("/dashboard", forceLoad:true); return; }
         Api.SetToken(token);
-
-        try
-        {
-            customers = await Api.GetCustomersAsync(asDealer: true);
-            accounts = await Api.GetAccountsAsync(asDealer: true);
-        }
-        catch (HttpRequestException ex)
-        {
-            customerMsg = ex.Message;
-        }
-        finally
-        {
-            loading = false;
-            StateHasChanged();
-        }
+        authorized = true;
+        try { customers = await Api.GetCustomersAsync(asDealer:true); }
+        catch (Exception ex) { failed = true; message = OwnershipUi.ErrorMessage(ex); }
+        finally { loading = false; StateHasChanged(); }
     }
 
-    async Task HandleCreateCustomer()
+    private async Task CreateCustomerAsync()
     {
-        isProcessingCustomer = true;
-        customerMsg = "";
+        if (busy || string.IsNullOrWhiteSpace(customerName)) return;
+        busy = true;
         try
         {
-            var res = await Api.CreateCustomerAsync(createCustomerModel, asDealer: true);
-            customerMsg = $"Customer created: {res?.Id}";
-            customers = await Api.GetCustomersAsync(asDealer: true);
-            createCustomerModel = new();
+            var created = await Api.CreateCustomerAsync(new() { Name = customerName.Trim() }, asDealer:true);
+            customerName = "";
+            customers = await Api.GetCustomersAsync(asDealer:true);
+            account.CustomerId = created?.Id;
+            failed = false; message = "Customer created.";
+            refreshVersion++;
         }
-        catch (HttpRequestException ex) { customerMsg = ex.Message; }
-        catch (Exception ex) { customerMsg = ex.Message; }
-        finally { isProcessingCustomer = false; StateHasChanged(); }
+        catch (Exception ex) { failed = true; message = OwnershipUi.ErrorMessage(ex); }
+        finally { busy = false; }
     }
 
-    async Task HandleCreateAccount()
+    private async Task CreateCustomerAccountAsync()
     {
-        isProcessingAccount = true;
-        accountMsg = "";
+        if (busy || !CanCreateAccount) return;
+        busy = true;
         try
         {
-            // enforce Customer role for dealer-created accounts
-            createAccountModel.Role = AccountRole.Customer;
-            createAccountModel.CustomerId = SelectedCustomerIdForAccount;
-
-            var res = await Api.CreateAccountAsync(createAccountModel, asDealer: true);
-            accountMsg = $"Account created: {res?.Id}";
-            accounts = await Api.GetAccountsAsync(asDealer: true);
-            createAccountModel = new() { Role = AccountRole.Customer };
+            account.Role = AccountRole.Customer;
+            var created = await Api.CreateAccountAsync(account, asDealer:true);
+            if (created is null) throw new InvalidOperationException();
+            account = new() { Role = AccountRole.Customer };
+            failed = false; message = "Customer account created.";
+            refreshVersion++;
         }
-        catch (HttpRequestException ex) { accountMsg = ex.Message; }
-        catch (Exception ex) { accountMsg = ex.Message; }
-        finally { isProcessingAccount = false; StateHasChanged(); }
-    }
-
-    async Task AssignUnit()
-    {
-        isProcessingAssign = true;
-        assignMsg = "";
-
-        try
-        {
-            if (assignAccountId == null) { assignMsg = "Choose customer account."; return; }
-            if (string.IsNullOrWhiteSpace(assignMac)) { assignMsg = "Provide MAC address."; return; }
-
-            var dto = new AssignUnitDto
-            {
-                MacAddress = assignMac,
-                AccountId = assignAccountId.Value
-            };
-
-            var res = await Api.AssignUnitAsync(dto, asDealer: true);
-            assignMsg = $"Unit assigned: {res?.MacAddress}";
-        }
-        catch (HttpRequestException ex) { assignMsg = ex.Message; }
-        catch (Exception ex) { assignMsg = ex.Message; }
-        finally { isProcessingAssign = false; StateHasChanged(); }
+        catch (Exception ex) { failed = true; message = OwnershipUi.ErrorMessage(ex); }
+        finally { busy = false; }
     }
 }

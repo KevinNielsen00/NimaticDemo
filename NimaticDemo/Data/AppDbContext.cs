@@ -48,7 +48,19 @@ public class AppDbContext : DbContext
             .HasMany(a => a.Units)
             .WithOne(u => u.Account)
             .HasForeignKey(u => u.AccountId)
-            .OnDelete(DeleteBehavior.Cascade);
+            .OnDelete(DeleteBehavior.SetNull);
+
+        modelBuilder.Entity<Unit>()
+            .HasOne(u => u.Dealer)
+            .WithMany()
+            .HasForeignKey(u => u.DealerId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<Unit>()
+            .HasOne(u => u.SalespersonAccount)
+            .WithMany()
+            .HasForeignKey(u => u.SalespersonAccountId)
+            .OnDelete(DeleteBehavior.SetNull);
 
         modelBuilder.Entity<Unit>()
             .HasIndex(u => u.MacAddress)

@@ -1,661 +1,277 @@
-﻿@page "/admin"
+@page "/admin"
 @rendermode @(new InteractiveServerRenderMode(prerender: false))
-@using Frontend.Models
-@inject Frontend.Services.ApiService Api
-@inject Frontend.Services.AuthService AuthService
+@inject ApiService Api
+@inject AuthService AuthService
 @inject NavigationManager Nav
 @inject AuthenticationStateProvider AuthStateProvider
 @inject IJSRuntime JS
 
-<h3>Admin panel</h3>
+<h3 class="mb-3">Admin panel</h3>
 
 @if (loading)
 {
-    <div class="d-flex align-items-center">
-        <div class="spinner-border text-primary me-2" role="status"></div>
-        <span>Loading...</span>
-    </div>
+    <p>Loading...</p>
 }
-else if (!isAuthorized)
+else if (!authorized)
 {
-    <div class="alert alert-danger">Not authorized. Redirecting...</div>
+    <div class="alert alert-danger">Not authorized.</div>
 }
 else
 {
-    <div class="row g-3">
-        <!-- Create Account (Admin can create Admin/Dealer/Customer) -->
-        <div class="col-12">
-            <div class="card">
-                <div class="card-header">Create Account</div>
+    <div class="d-flex justify-content-end mb-3">
+        <button class="btn btn-outline-secondary btn-sm" @onclick="RefreshAsync" disabled="@busy">Refresh</button>
+    </div>
+    @if (!string.IsNullOrEmpty(message))
+    {
+        <div class="alert @(failed ? "alert-danger" : "alert-success")" role="status">@message</div>
+    }
+
+    <div class="row g-3 mb-4">
+        <div class="col-lg-4">
+            <div class="card h-100">
+                <div class="card-header">Create dealer organization</div>
                 <div class="card-body">
-                    <EditForm Model="createAccountModel" OnValidSubmit="HandleCreateAccount">
-                        <div class="row g-2">
-                            <div class="col-md-3">
-                                <label class="form-label">Role</label>
-                                <InputSelect class="form-select" @bind-Value="createAccountModel.Role">
-                                    @foreach (AccountRole r in Enum.GetValues(typeof(AccountRole)))
-                                    {
-                                        <option value="@r">@r.ToString()</option>
-                                    }
-                                </InputSelect>
-                            </div>
-
-                            <div class="col-md-5">
-                                <label class="form-label">Assign to Dealer (dealer account) - optional</label>
-                                <select class="form-select" @bind="SelectedDealerAccountId">
-                                    <option value="">-- optional dealer account --</option>
-                                    @foreach (var da in dealerAccounts)
-                                    {
-                                        <option value="@da.Id">@da.Name (@da.Email)</option>
-                                    }
-                                </select>
-                            </div>
-
-                            <div class="col-md-6">
-                                <label class="form-label">Name</label>
-                                <InputText class="form-control" @bind-Value="createAccountModel.Name" />
-                            </div>
-
-                            <div class="col-md-6">
-                                <label class="form-label">Email</label>
-                                <InputText class="form-control" @bind-Value="createAccountModel.Email" />
-                            </div>
-
-                            <div class="col-md-6">
-                                <label class="form-label">Temp password</label>
-                                <InputText class="form-control" @bind-Value="createAccountModel.TempPassword" />
-                            </div>
-                        </div>
-
-                        <div class="mt-3">
-                            <button class="btn btn-primary" disabled="@isProcessingAccount">
-                                @if (isProcessingAccount)
-                                {
-                                    <span class="spinner-border spinner-border-sm me-2" role="status"></span>
-                                    <span>Creating...</span>
-                                }
-                                else
-                                {
-                                    <span>Create Account</span>
-                                }
-                            </button>
-
-                            @if (!string.IsNullOrWhiteSpace(accountMsg))
-                            {
-                                <div class="mt-2 text-muted">@accountMsg</div>
-                            }
-                        </div>
-                    </EditForm>
-
-                    <div class="form-text mt-2">
-                        Tip: To create a Dealer account choose role "Dealer". To create a Customer choose "Customer" and pick a Dealer account above.
-                    </div>
+                    <label class="form-label" for="dealer-name">Dealer name</label>
+                    <input id="dealer-name" class="form-control mb-2" @bind="dealerName" disabled="@busy" />
+                    <button class="btn btn-primary" @onclick="CreateDealerAsync" disabled="@(busy || string.IsNullOrWhiteSpace(dealerName))">Create dealer</button>
                 </div>
             </div>
         </div>
-
-        <!-- Assign Unit -->
-        <div class="col-12">
-            <div class="card">
-                <div class="card-header">Assign Unit to Account</div>
+        <div class="col-lg-4">
+            <div class="card h-100">
+                <div class="card-header">Create customer organization</div>
                 <div class="card-body">
-                    <div class="row g-2 align-items-end">
-                        <div class="col-md-3">
-                            <label class="form-label">Filter</label>
-                            <select class="form-select" @bind="assignAccountFilter">
-                                <option value="All">All accounts</option>
-                                <option value="Dealers">Dealers</option>
-                                <option value="Customers">Customers</option>
-                            </select>
-                        </div>
-
-                        <div class="col-md-5">
-                            <label class="form-label">Account</label>
-                            <select class="form-select" @bind="assignAccountId">
-                                <option value="">-- choose account --</option>
-                                @foreach (var a in FilteredAccounts)
-                                {
-                                    <option value="@a.Id">@a.Email (@a.Name) - @a.Role</option>
-                                }
-                            </select>
-                        </div>
-
-                        <div class="col-md-2">
-                            <label class="form-label">MAC</label>
-                            <InputText class="form-control" @bind-Value="assignMac" />
-                        </div>
-
-                        <div class="col-md-2">
-                            <button class="btn btn-primary w-100" @onclick="AssignUnit" disabled="@isProcessingAssign">
-                                @if (isProcessingAssign)
-                                {
-                                    <span class="spinner-border spinner-border-sm me-2" role="status"></span>
-                                    <span>Assigning...</span>
-                                }
-                                else
-                                {
-                                    <span>Assign Unit</span>
-                                }
-                            </button>
-                        </div>
-                    </div>
-
-                    @if (!string.IsNullOrWhiteSpace(assignMsg))
-                    {
-                        <div class="mt-2 text-muted">@assignMsg</div>
-                    }
-                </div>
-            </div>
-        </div>
-        <div class="col-12">
-            <div class="card">
-                <div class="card-header">
-                    Remove Unit from Dealer or Customer
-                </div>
-
-                <div class="card-body">
-                    <div class="row g-2 align-items-end">
-                        <div class="col-md-3">
-                            <label class="form-label">Account type</label>
-                            <select class="form-select" @bind="removeAccountFilter">
-                                <option value="Dealers">Dealers</option>
-                                <option value="Customers">Customers</option>
-                            </select>
-                        </div>
-
-                        <div class="col-md-5">
-                            <label class="form-label">Account</label>
-                            <select class="form-select"
-                                    @bind="removeAccountId"
-                                    @bind:after="LoadUnitsForRemoval">
-                                <option value="">-- choose account --</option>
-
-                                @foreach (var account in AccountsForRemoval)
-                                {
-                                    <option value="@account.Id">
-                                        @account.Email (@account.Name)
-                                    </option>
-                                }
-                            </select>
-                        </div>
-
-                        <div class="col-md-4">
-                            <label class="form-label">Unit MAC address</label>
-                            <select class="form-select" @bind="removeUnitId">
-                                <option value="">-- choose unit --</option>
-
-                                @foreach (var unit in unitsForRemoval)
-                                {
-                                    <option value="@unit.Id">
-                                        @unit.MacAddress
-                                        @(!string.IsNullOrWhiteSpace(unit.UnitName)
-                                            ? $" - {unit.UnitName}"
-                                            : "")
-                                    </option>
-                                }
-                            </select>
-                        </div>
-                    </div>
-
-                    <div class="mt-3">
-                        <button class="btn btn-danger"
-                                @onclick="RemoveUnit"
-                                disabled="@(isProcessingRemove ||
-                                           removeAccountId is null ||
-                                           removeUnitId is null)">
-                            @(isProcessingRemove ? "Removing..." : "Remove Unit")
-                        </button>
-                    </div>
-
-                    @if (!string.IsNullOrWhiteSpace(removeMsg))
-                    {
-                        <div class="alert alert-info mt-3">
-                            @removeMsg
-                        </div>
-                    }
-                </div>
-            </div>
-        </div>
-        <div class="col-12">
-            <div class="card">
-                <div class="card-header">
-                    Delete Unit
-                </div>
-
-                <div class="card-body">
-                    <label class="form-label">Unit</label>
-
-                    <select class="form-select"
-                            @bind="selectedDeleteUnitId">
-                        <option value="">-- choose unit --</option>
-
-                        @foreach (var unit in unitsForDeletion)
-                        {
-                            <option value="@unit.Id">
-                                @GetUnitDisplayName(unit)
-                            </option>
-                        }
-                        }
+                    <label class="form-label" for="new-customer-dealer">Dealer</label>
+                    <select id="new-customer-dealer" class="form-select mb-2" @bind="customerDealerId" disabled="@busy">
+                        <option value="">-- choose dealer --</option>
+                        @foreach (var dealer in dealers) { <option value="@dealer.Id">@dealer.Name</option> }
                     </select>
-
-                    @if (selectedDeleteUnit is not null)
-                    {
-                        <div class="card mt-3">
-                            <div class="card-body">
-                                <h5>Unit data</h5>
-
-                                <p class="mb-1">
-                                    <strong>MAC address:</strong>
-                                    @(string.IsNullOrWhiteSpace(selectedDeleteUnit.MacAddress)
-                                        ? "Not specified"
-                                        : selectedDeleteUnit.MacAddress)
-                                </p>
-
-                                <p class="mb-1">
-                                    <strong>Name:</strong>
-                                    @(string.IsNullOrWhiteSpace(selectedDeleteUnit.UnitName)
-                                        ? "Not specified"
-                                        : selectedDeleteUnit.UnitName)
-                                </p>
-
-                                <p class="mb-1">
-                                    <strong>Location:</strong>
-                                    @(string.IsNullOrWhiteSpace(selectedDeleteUnit.Location)
-                                        ? "Not specified"
-                                        : selectedDeleteUnit.Location)
-                                </p>
-
-                                <p class="mb-0">
-                                    <strong>Created:</strong>
-                                    @selectedDeleteUnit.CreatedAt.ToLocalTime()
-                                </p>
-                            </div>
-                        </div>
-
-                        <button class="btn btn-danger mt-3"
-                                @onclick="DeleteSelectedUnitAsync"
-                                disabled="@isDeletingUnit">
-                            @(isDeletingUnit ? "Deleting..." : "Delete Unit")
-                        </button>
-                    }
-
-                    @if (!string.IsNullOrWhiteSpace(deleteUnitMessage))
-                    {
-                        <div class="alert alert-info mt-3">
-                            @deleteUnitMessage
-                        </div>
-                    }
+                    <label class="form-label" for="new-customer-name">Customer name</label>
+                    <input id="new-customer-name" class="form-control mb-2" @bind="customerName" disabled="@busy" />
+                    <button class="btn btn-primary" @onclick="CreateCustomerAsync" disabled="@(busy || !customerDealerId.HasValue || string.IsNullOrWhiteSpace(customerName))">Create customer</button>
+                </div>
+            </div>
+        </div>
+        <div class="col-lg-4">
+            <div class="card h-100">
+                <div class="card-header">Create account</div>
+                <div class="card-body">
+                    <fieldset disabled="@busy">
+                        <label class="form-label" for="account-role">Role</label>
+                        <select id="account-role" class="form-select mb-2" @bind="account.Role" @bind:after="RoleChanged">
+                            <option value="@AccountRole.Admin">Admin</option>
+                            <option value="@AccountRole.Dealer">Dealer</option>
+                            <option value="@AccountRole.Customer">Customer</option>
+                        </select>
+                        @if (account.Role != AccountRole.Admin)
+                        {
+                            <label class="form-label" for="account-dealer">Dealer organization</label>
+                            <select id="account-dealer" class="form-select mb-2" @bind="account.DealerId" @bind:after="DealerChanged">
+                                <option value="">-- choose dealer --</option>
+                                @foreach (var dealer in dealers) { <option value="@dealer.Id">@dealer.Name</option> }
+                            </select>
+                        }
+                        @if (account.Role == AccountRole.Customer)
+                        {
+                            <label class="form-label" for="account-customer">Customer organization</label>
+                            <select id="account-customer" class="form-select mb-2" @bind="account.CustomerId">
+                                <option value="">-- choose customer --</option>
+                                @foreach (var customer in customers.Where(c => c.DealerId == account.DealerId)) { <option value="@customer.Id">@customer.Name</option> }
+                            </select>
+                        }
+                        <label class="form-label" for="account-name">Name</label>
+                        <input id="account-name" class="form-control mb-2" @bind="account.Name" />
+                        <label class="form-label" for="account-email">Email</label>
+                        <input id="account-email" class="form-control mb-2" type="email" @bind="account.Email" />
+                        <label class="form-label" for="account-password">Temporary password</label>
+                        <input id="account-password" class="form-control mb-2" type="password" autocomplete="new-password" @bind="account.TempPassword" />
+                        <button class="btn btn-primary" @onclick="CreateAccountAsync" disabled="@(busy || !CanCreateAccount)">Create account</button>
+                    </fieldset>
                 </div>
             </div>
         </div>
     </div>
+
+    <div class="card mb-3">
+        <div class="card-header">Unit allocation</div>
+        <div class="card-body">
+            <label class="form-label" for="admin-unit">Unit</label>
+            <select id="admin-unit" class="form-select mb-3" @bind="selectedId" @bind:after="UnitChanged" disabled="@busy">
+                <option value="">-- choose unit --</option>
+                @foreach (var item in units) { <option value="@item.Id">@OwnershipUi.UnitLabel(item) — @OwnershipUi.OwnershipLabel(item.OwnershipStatus)</option> }
+            </select>
+            @if (Selected is { } unit)
+            {
+                <div class="border rounded p-3 mb-3">
+                    <h5>@OwnershipUi.UnitLabel(unit)</h5>
+                    <UnitOwnershipSummary Unit="unit" />
+                    <div class="small text-body-secondary">Location: @(unit.Location ?? "Not specified")</div>
+                    <div class="small text-body-secondary">Created: @unit.CreatedAt.ToLocalTime()</div>
+                    <a href="@($"/unit/{unit.Id}")">View unit data</a>
+                </div>
+                <fieldset disabled="@busy">
+                    <div class="row g-3 align-items-end">
+                        <div class="col-md-5">
+                            <label class="form-label" for="admin-target">Allocate to account</label>
+                            <select id="admin-target" class="form-select" @bind="targetId">
+                                <option value="">-- choose account --</option>
+                                @foreach (var target in Targets)
+                                {
+                                    <option value="@target.Id">@AccountLabel(target)</option>
+                                }
+                            </select>
+                        </div>
+                        <div class="col-md-3"><label class="form-label" for="admin-unit-name">Unit name</label><input id="admin-unit-name" class="form-control" @bind="unitName" /></div>
+                        <div class="col-md-4"><label class="form-label" for="admin-location">Location</label><input id="admin-location" class="form-control" @bind="unitLocation" /></div>
+                    </div>
+                    <div class="d-flex flex-wrap gap-2 mt-3">
+                        <button class="btn btn-primary" @onclick="AssignAsync" disabled="@(!targetId.HasValue)">Assign unit</button>
+                        <button class="btn btn-outline-primary" @onclick="SaveDetailsAsync">Save details</button>
+                    </div>
+                    <p class="form-text mb-0">New units must be allocated to a dealer first. Assigning to a new dealer clears the former customer and salesperson.</p>
+                </fieldset>
+            }
+        </div>
+    </div>
+    @if (Selected is { } chosen)
+    {
+        <div class="card border-danger">
+            <div class="card-header">Return or delete selected unit</div>
+            <div class="card-body">
+                <p class="mb-2"><strong>@OwnershipUi.UnitLabel(chosen)</strong></p>
+                <div class="d-flex flex-wrap gap-2">
+                    <button class="btn btn-outline-secondary" @onclick="ReturnAsync" disabled="@(busy || chosen.OwnershipStatus == "InInventory" || chosen.AccountId == null)">Return to Inventory</button>
+                    <button class="btn btn-danger" @onclick="DeleteAsync" disabled="@busy">Delete unit permanently</button>
+                </div>
+                <p class="form-text mb-0">Returning a unit preserves its measurements. Deleting a unit permanently deletes its measurements.</p>
+                @if (chosen.AccountId == null && chosen.OwnershipStatus != "InInventory")
+                {
+                    <p class="form-text mb-0">A legacy unit without an account must be allocated before returning it to inventory.</p>
+                }
+            </div>
+        </div>
+    }
 }
 
 @code {
-    bool loading = true;
-    bool isAuthorized = false;
-    bool checkedLoginState;
-
-    List<DealerDto> dealers = new();
-    List<CustomerDto> customersForSelectedDealer = new();
-    List<AccountDto> accounts = new();
-
-    List<AccountDto> dealerAccounts = new();
-    List<UnitDto> unitsForDeletion = new();
-
-    // create account model
-    CreateAccountDto createAccountModel = new();
-
-    // flags and messages
-    bool isProcessingAccount = false;
-    bool isProcessingAssign = false;
-
-    string accountMsg = "";
-    string assignMsg = "";
-
-    Guid? selectedDealerAccountId;
-    Guid? assignAccountId = null;
-    string assignMac = "";
-    string assignUnitName = "";
-    string assignLocation = "";
-    string assignAccountFilter = "All";
-
-    
-    Guid? selectedDeleteUnitId;
-    bool isDeletingUnit;
-    string deleteUnitMessage = "";
-
-    UnitDto? selectedDeleteUnit =>
-        selectedDeleteUnitId.HasValue
-            ? unitsForDeletion.FirstOrDefault(u => u.Id == selectedDeleteUnitId.Value)
-            : null;
-
-    IEnumerable<AccountDto> FilteredAccounts =>
-        assignAccountFilter switch
-        {
-            "Dealers" => accounts.Where(a => a.Role == AccountRole.Dealer),
-            "Customers" => accounts.Where(a => a.Role == AccountRole.Customer),
-            _ => accounts
-        };
-
-    Guid? SelectedDealerAccountId
-    {
-        get => selectedDealerAccountId;
-        set
-        {
-            if (selectedDealerAccountId != value)
-            {
-                selectedDealerAccountId = value;
-
-                if (selectedDealerAccountId.HasValue)
-                {
-                    var acct = accounts.FirstOrDefault(a => a.Id == selectedDealerAccountId.Value);
-                    createAccountModel.DealerId = acct?.DealerId;
-                    _ = LoadCustomersForDealerAsync(acct?.DealerId);
-                }
-                else
-                {
-                    createAccountModel.DealerId = null;
-                    customersForSelectedDealer = new();
-                }
-            }
-        }
-    }
-
-    private static string GetUnitDisplayName(UnitDto unit)
-    {
-        var nameParts = new List<string>();
-
-        if (!string.IsNullOrWhiteSpace(unit.MacAddress))
-            nameParts.Add(unit.MacAddress);
-
-        if (!string.IsNullOrWhiteSpace(unit.UnitName))
-            nameParts.Add(unit.UnitName);
-
-        if (nameParts.Count == 0)
-            return $"Unit without MAC address ({unit.Id})";
-
-        return string.Join(" - ", nameParts);
-    }
-
-    protected override void OnInitialized()
-    {
-        loading = true;
-    }
+    private bool loading = true, authorized, busy, failed;
+    private List<DealerDto> dealers = [];
+    private List<CustomerDto> customers = [];
+    private List<AccountDto> accounts = [];
+    private List<UnitDto> units = [];
+    private string dealerName = "", customerName = "", unitName = "", unitLocation = "";
+    private Guid? customerDealerId, selectedId, targetId;
+    private CreateAccountDto account = new() { Role = AccountRole.Dealer };
+    private string? message;
+    private UnitDto? Selected => units.FirstOrDefault(u => u.Id == selectedId);
+    private IEnumerable<AccountDto> Targets => OwnershipUi.AdminAssignmentTargets(Selected, accounts, customers).OrderBy(a => a.Role).ThenBy(a => a.Name);
+    private bool CanCreateAccount => account.Role is AccountRole.Admin or AccountRole.Dealer or AccountRole.Customer &&
+        !string.IsNullOrWhiteSpace(account.Name) && new System.ComponentModel.DataAnnotations.EmailAddressAttribute().IsValid(account.Email) &&
+        !string.IsNullOrWhiteSpace(account.TempPassword) && !account.TempPassword.Contains('\0') &&
+        account.TempPassword.Length >= 8 && System.Text.Encoding.UTF8.GetByteCount(account.TempPassword) <= 72 &&
+        (account.Role == AccountRole.Admin || dealers.Any(d => d.Id == account.DealerId)) &&
+        (account.Role != AccountRole.Customer || customers.Any(c => c.Id == account.CustomerId && c.DealerId == account.DealerId));
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
-        if (!firstRender || checkedLoginState)
-            return;
-
-        checkedLoginState = true;
-
-        loading = true;
-        StateHasChanged();
-
-        var authState = await AuthStateProvider.GetAuthenticationStateAsync();
-        var user = authState.User;
-
-        if (user?.Identity?.IsAuthenticated != true)
-        {
-            isAuthorized = false;
-            loading = false;
-            Nav.NavigateTo("/login");
-            return;
-        }
-
-        // require Admin for this page
-        if (!user.IsInRole("Admin") && !user.IsInRole(nameof(AccountRole.Admin)))
-        {
-            isAuthorized = false;
-            loading = false;
-            Nav.NavigateTo("/dashboard");
-            return;
-        }
-
-        isAuthorized = true;
-
+        if (!firstRender) return;
         var token = await AuthService.GetTokenAsync();
-        Api.SetToken(token);
-
-        try
-        {
-            dealers = await Api.GetDealersAsync();
-            accounts = await Api.GetAccountsAsync();
-            dealerAccounts = accounts.Where(a => a.Role == AccountRole.Dealer).ToList();
-
-            unitsForDeletion = await Api.GetUnitsAsync();
-        }
-        catch (HttpRequestException ex)
-        {
-            accountMsg = ex.Message;
-        }
-        finally
-        {
-            loading = false;
-            StateHasChanged();
-        }
+        if (string.IsNullOrWhiteSpace(token)) { Nav.NavigateTo("/login", forceLoad:true); return; }
+        if (OwnershipUi.RequiresPasswordChange(token)) { Nav.NavigateTo("/change-password", forceLoad:true); return; }
+        var state = await AuthStateProvider.GetAuthenticationStateAsync();
+        if (!state.User.IsInRole("Admin")) { Nav.NavigateTo("/dashboard", forceLoad:true); return; }
+        Api.SetToken(token); authorized = true;
+        await RefreshAsync(); loading = false;
+        StateHasChanged();
     }
 
-    async Task LoadCustomersForDealerAsync(Guid? dealerId)
+    private async Task ReloadAsync()
     {
-        if (!dealerId.HasValue)
-        {
-            customersForSelectedDealer = new();
-            StateHasChanged();
-            return;
-        }
-
-        try
-        {
-            customersForSelectedDealer = await Api.GetCustomersAsync(dealerId);
-            StateHasChanged();
-        }
-        catch (Exception ex)
-        {
-            accountMsg = ex.Message;
-            StateHasChanged();
-        }
+        dealers = (await Api.GetDealersAsync()).OrderBy(d => d.Name).ToList();
+        customers = (await Api.GetCustomersAsync()).OrderBy(c => c.Name).ToList();
+        accounts = await Api.GetAccountsAsync();
+        units = (await Api.GetUnitsAsync()).OrderBy(OwnershipUi.UnitLabel).ToList();
+        if (Selected == null) selectedId = null;
+        UnitChanged();
     }
 
-    async Task HandleCreateAccount()
+    private async Task RefreshAsync()
     {
-        isProcessingAccount = true;
-        accountMsg = "";
-
-        try
-        {
-            // ensure DealerId is set from selected dealer account (if any)
-            createAccountModel.DealerId = createAccountModel.DealerId;
-
-            var res = await Api.CreateAccountAsync(createAccountModel);
-            if (res is null)
-            {
-                accountMsg = "No response from server.";
-            }
-            else
-            {
-                accountMsg = $"Account created: {res.Id} ({res.Email})";
-                accounts = await Api.GetAccountsAsync();
-                dealerAccounts = accounts.Where(a => a.Role == AccountRole.Dealer).ToList();
-                // reset form
-                createAccountModel = new();
-                customersForSelectedDealer = new();
-                selectedDealerAccountId = null;
-            }
-        }
-        catch (HttpRequestException ex)
-        {
-            accountMsg = ex.Message;
-        }
-        catch (Exception ex)
-        {
-            accountMsg = ex.Message;
-        }
-        finally
-        {
-            isProcessingAccount = false;
-            StateHasChanged();
-        }
+        if (busy) return;
+        busy = true;
+        try { await ReloadAsync(); }
+        catch (Exception ex) { units.Clear(); accounts.Clear(); selectedId = null; failed = true; message = OwnershipUi.ErrorMessage(ex); }
+        finally { busy = false; }
     }
 
-    async Task AssignUnit()
+    private void RoleChanged() { account.DealerId = null; account.CustomerId = null; }
+    private void DealerChanged() { account.CustomerId = null; }
+    private void UnitChanged() { targetId = null; unitName = Selected?.UnitName ?? ""; unitLocation = Selected?.Location ?? ""; }
+    private string AccountLabel(AccountDto target)
     {
-        isProcessingAssign = true;
-        assignMsg = "";
-
-        try
-        {
-            if (assignAccountId == null) { assignMsg = "Choose account."; return; }
-            var dto = new AssignUnitDto
-            {
-                MacAddress = assignMac,
-                AccountId = assignAccountId.Value,
-                UnitName = assignUnitName,
-                Location = assignLocation
-            };
-
-            var res = await Api.AssignUnitAsync(dto);
-            assignMsg = $"Unit assigned: {res?.MacAddress}";
-            // refresh accounts/units if needed
-            accounts = await Api.GetAccountsAsync();
-        }
-        catch (HttpRequestException ex)
-        {
-            assignMsg = ex.Message;
-        }
-        catch (Exception ex)
-        {
-            assignMsg = ex.Message;
-        }
-        finally
-        {
-            isProcessingAssign = false;
-            StateHasChanged();
-        }
+        var organization = target.Role == AccountRole.Dealer
+            ? dealers.FirstOrDefault(d => d.Id == target.DealerId)?.Name
+            : customers.FirstOrDefault(c => c.Id == target.CustomerId)?.Name;
+        return $"{organization} — {target.Name} ({target.Role}, {target.Email})";
     }
 
-    List<UnitDto> unitsForRemoval = new();
-
-    Guid? removeAccountId;
-    Guid? removeUnitId;
-
-    string removeAccountFilter = "Dealers";
-    string removeMsg = "";
-    bool isProcessingRemove;
-
-    IEnumerable<AccountDto> AccountsForRemoval =>
-        accounts.Where(a =>
-            removeAccountFilter == "Dealers"
-                ? a.Role == AccountRole.Dealer
-                : a.Role == AccountRole.Customer);
-
-    async Task LoadUnitsForRemoval()
+    private async Task MutateAsync(Func<Task> action, string success)
     {
-        removeUnitId = null;
-        unitsForRemoval = new();
-
-        if (!removeAccountId.HasValue)
-            return;
-
-        try
-        {
-            unitsForRemoval =
-                await Api.GetUnitsForAccountAsync(removeAccountId.Value);
-
-            removeMsg = unitsForRemoval.Count == 0
-                ? "Denne account har ingen units."
-                : "";
-        }
-        catch (Exception ex)
-        {
-            removeMsg = ex.Message;
-        }
-
-        await InvokeAsync(StateHasChanged);
+        if (busy) return;
+        busy = true;
+        try { await action(); failed = false; message = success; await ReloadAsync(); }
+        catch (Exception ex) { failed = true; message = OwnershipUi.ErrorMessage(ex); }
+        finally { busy = false; }
     }
 
-    async Task RemoveUnit()
+    private Task CreateDealerAsync() => string.IsNullOrWhiteSpace(dealerName) ? Task.CompletedTask : MutateAsync(async () =>
     {
-        if (!removeAccountId.HasValue || !removeUnitId.HasValue)
-            return;
+        var result = await Api.CreateDealerAsync(new() { Name = dealerName.Trim() });
+        account.DealerId = result?.Id; account.Role = AccountRole.Dealer; account.CustomerId = null; dealerName = "";
+    }, "Dealer organization created.");
 
-        isProcessingRemove = true;
-        removeMsg = "";
+    private Task CreateCustomerAsync() => !customerDealerId.HasValue || string.IsNullOrWhiteSpace(customerName) ? Task.CompletedTask : MutateAsync(async () =>
+    {
+        var result = await Api.CreateCustomerAsync(new() { Name = customerName.Trim(), DealerId = customerDealerId });
+        account.Role = AccountRole.Customer; account.DealerId = customerDealerId; account.CustomerId = result?.Id; customerName = "";
+    }, "Customer organization created.");
 
-        try
+    private Task CreateAccountAsync() => !CanCreateAccount ? Task.CompletedTask : MutateAsync(async () =>
+    {
+        await Api.CreateAccountAsync(account);
+        account = new() { Role = AccountRole.Dealer };
+    }, "Account created.");
+
+    private async Task AssignAsync()
+    {
+        if (busy || Selected is not { } unit || targetId is not Guid target) return;
+        var destination = Targets.FirstOrDefault(a => a.Id == target);
+        if (destination is null) return;
+        if (destination.Role == AccountRole.Dealer && unit.DealerId.HasValue &&
+            (destination.DealerId != unit.DealerId || unit.CustomerId.HasValue || unit.CustomerName != null))
         {
-            var removedUnit = unitsForRemoval
-                .FirstOrDefault(u => u.Id == removeUnitId.Value);
-
-            await Api.RemoveUnitFromAccountAsync(
-                removeAccountId.Value,
-                removeUnitId.Value);
-
-            unitsForRemoval.RemoveAll(u => u.Id == removeUnitId.Value);
-            removeUnitId = null;
-
-            removeMsg = removedUnit is null
-                ? "Unit removed."
-                : $"Unit {removedUnit.MacAddress} was removed from the account.";
+            if (!await JS.InvokeAsync<bool>("confirm", "Assign this unit to the dealer? The customer assignment will be cleared. A change of dealer also clears the salesperson.")) return;
         }
-        catch (HttpRequestException ex)
+        await MutateAsync(async () =>
         {
-            removeMsg = ex.Message;
-        }
-        catch (Exception ex)
-        {
-            removeMsg = ex.Message;
-        }
-        finally
-        {
-            isProcessingRemove = false;
-            StateHasChanged();
-        }
+            await Api.AssignUnitAsync(new() { MacAddress = unit.MacAddress, AccountId = target, UnitName = unitName, Location = unitLocation });
+        }, "Unit assigned.");
     }
 
-    async Task DeleteSelectedUnitAsync()
+    private Task SaveDetailsAsync() => Selected is not { } unit ? Task.CompletedTask : MutateAsync(
+        () => Api.UpdateUnitDetailsAsync(unit.Id, new() { UnitName = unitName, Location = unitLocation }), "Unit details saved.");
+
+    private async Task ReturnAsync()
     {
-        if (!selectedDeleteUnitId.HasValue)
-            return;
+        if (busy || Selected is not { AccountId: Guid accountId } unit || unit.OwnershipStatus == "InInventory") return;
+        if (await JS.InvokeAsync<bool>("confirm", $"Return {OwnershipUi.UnitLabel(unit)} to Nimatic inventory? Dealer, customer and salesperson access will be removed. Measurements are preserved."))
+            await MutateAsync(() => Api.RemoveUnitFromAccountAsync(accountId,unit.Id), "Unit returned to inventory.");
+    }
 
-        var unit = selectedDeleteUnit;
-
-        var confirmed = await JS.InvokeAsync<bool>(
-            "confirm",
-            $"Are you sure you want to permanently delete " +
-            $"{GetUnitDisplayName(unit)}? " +
-            "All measurement data for this unit will also be deleted.");
-
-        if (!confirmed)
-            return;
-
-        isDeletingUnit = true;
-        deleteUnitMessage = "";
-
-        try
-        {
-            await Api.DeleteUnitAsync(selectedDeleteUnitId.Value);
-
-            unitsForDeletion.RemoveAll(u => u.Id == selectedDeleteUnitId.Value);
-            selectedDeleteUnitId = null;
-
-            deleteUnitMessage = unit is null
-                ? "Unit deleted."
-                : $"Unit {unit.MacAddress} was deleted.";
-        }
-        catch (HttpRequestException ex)
-        {
-            deleteUnitMessage = ex.Message;
-        }
-        catch (Exception ex)
-        {
-            deleteUnitMessage = ex.Message;
-        }
-        finally
-        {
-            isDeletingUnit = false;
-            StateHasChanged();
-        }
+    private async Task DeleteAsync()
+    {
+        if (busy || Selected is not { } unit) return;
+        if (await JS.InvokeAsync<bool>("confirm", $"Permanently delete {OwnershipUi.UnitLabel(unit)} and ALL its measurements?"))
+            await MutateAsync(async () => { await Api.DeleteUnitAsync(unit.Id); selectedId = null; }, "Unit deleted.");
     }
 }

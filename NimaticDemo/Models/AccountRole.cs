@@ -4,6 +4,7 @@
     {
         Admin = 0,
         Dealer = 1,
-        Customer = 2
+        Customer = 2,
+        Salesperson = 3
     }
 }

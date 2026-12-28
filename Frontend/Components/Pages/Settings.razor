@@ -102,6 +102,11 @@ else if (!string.IsNullOrWhiteSpace(message))
                 return;
             }
 
+            if (OwnershipUi.RequiresPasswordChange(token))
+            {
+                Navigation.NavigateTo("/change-password", forceLoad:true);
+                return;
+            }
             ApiService.SetToken(token);
             settings = await ApiService.GetSettingsAsync();
             await JS.InvokeVoidAsync("themeManager.setDarkMode", settings!.DarkMode);

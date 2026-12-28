@@ -8,6 +8,11 @@
 
 <h3>Login</h3>
 
+@if (PasswordChanged)
+{
+    <div class="alert alert-success">Password changed. Please sign in with your new password.</div>
+}
+
 <div class="mb-3">
     <label class="form-label">Email</label>
     <input class="form-control" @bind="model.Email" />
@@ -34,6 +39,7 @@
     private string? errorMessage;
     private bool isLoading;
     private bool checkedLoginState;
+    [SupplyParameterFromQuery(Name = "passwordChanged")] public bool PasswordChanged { get; set; }
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
@@ -47,7 +53,7 @@
         if (!string.IsNullOrWhiteSpace(token))
         {
             ApiService.SetToken(token);
-            Navigation.NavigateTo("/dashboard", forceLoad: true);
+            Navigation.NavigateTo(OwnershipUi.StartPage(token), forceLoad: true);
         }
     }
 
@@ -66,7 +72,7 @@
                 return;
             }
 
-            var targetPage = result.MustChangePassword
+            var targetPage = result.MustChangePassword || OwnershipUi.RequiresPasswordChange(result.Token)
                 ? "/change-password"
                 : "/dashboard";
 

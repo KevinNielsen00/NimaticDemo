@@ -1,0 +1,49 @@
+<div class="card shadow-sm p-3 h-100">
+    <h5 class="text-break">@DisplayName</h5>
+    @if (!string.IsNullOrWhiteSpace(Unit.UnitName) && !string.IsNullOrWhiteSpace(Unit.MacAddress))
+    {
+        <div class="small text-body-secondary text-break mb-2">@Unit.MacAddress</div>
+    }
+    <UnitOwnershipSummary Unit="Unit" />
+    <hr class="mt-0 mb-2" />
+    @if (Latest is null)
+    {
+        <span class="badge bg-secondary mb-2">No data</span>
+        <p>No measurements yet</p>
+    }
+    else
+    {
+        <span class="badge @StatusBadgeClass mb-2">@StatusText</span>
+        <h2>@Latest.FillPercentage.ToString("0")% Full</h2>
+        <p class="mb-1"><b>Status:</b> @StatusDescription</p>
+        <p class="mb-1"><b>Last update:</b> @GetTimeAgo(Latest.MeasuredAt)</p>
+    }
+    <div class="mt-auto pt-2">
+        <button class="btn btn-primary w-100" @onclick="() => OnView.InvokeAsync(Unit.Id)">View Data</button>
+    </div>
+</div>
+
+@code {
+    [Parameter, EditorRequired] public UnitDto Unit { get; set; } = new();
+    [Parameter] public MeasurementDto? Latest { get; set; }
+    [Parameter] public EventCallback<Guid> OnView { get; set; }
+
+    private string DisplayName => !string.IsNullOrWhiteSpace(Unit.UnitName) ? Unit.UnitName :
+        !string.IsNullOrWhiteSpace(Unit.MacAddress) ? Unit.MacAddress : "Unnamed Unit";
+
+    private string StatusBadgeClass => Latest!.FillPercentage < 15 ? "bg-danger" :
+        Latest.FillPercentage <= 35 ? "bg-warning text-dark" : "bg-success";
+    private string StatusText => Latest!.FillPercentage < 15 ? "Critical" :
+        Latest.FillPercentage <= 35 ? "Needs Attention" : "Good";
+    private string StatusDescription => Latest!.FillPercentage < 15 ? "Barrel is almost empty" :
+        Latest.FillPercentage <= 35 ? "Barrel is getting low" : "Barrel level is good";
+
+    private static string GetTimeAgo(DateTime measuredAt)
+    {
+        var span = DateTime.UtcNow - measuredAt;
+        if (span.TotalSeconds < 60) return $"{(int)span.TotalSeconds} seconds ago";
+        if (span.TotalMinutes < 60) return $"{(int)span.TotalMinutes} minute{((int)span.TotalMinutes == 1 ? "" : "s")} ago";
+        if (span.TotalHours < 24) return $"{(int)span.TotalHours} hour{((int)span.TotalHours == 1 ? "" : "s")} ago";
+        return $"{(int)span.TotalDays} day{((int)span.TotalDays == 1 ? "" : "s")} ago";
+    }
+}

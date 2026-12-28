@@ -8,6 +8,9 @@ using Microsoft.Extensions.Logging;
 using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Text.Json;
+using System.Security.Claims;
+using System.IdentityModel.Tokens.Jwt;
 
 var services = new ServiceCollection().AddLogging().BuildServiceProvider();
 await using var renderer = new HtmlRenderer(services, services.GetRequiredService<ILoggerFactory>());
@@ -55,12 +58,135 @@ Check(result?.RunMode==2&&handler.LastUri?.AbsolutePath==$"/api/units/{id}/devic
 var deviceConfig=await api.GetDeviceConfigurationAsync(id);
 Check(deviceConfig?.ModeConfiguration?.DistanceDeltaMm==25&&handler.LastUri?.AbsolutePath==$"/api/units/{id}/device-configuration","configuration API typed deserialization and URI");
 Check(api.MeasurementHubUri.AbsoluteUri=="http://127.0.0.1:55155/measurementHub","configured SignalR URI");
+var owner = await api.GetUnitAsync(id);
+Check(owner?.DealerName=="Dealer A"&&owner.CustomerName=="Customer A"&&owner.SalespersonName=="Seller A"&&owner.OwnershipStatus=="CustomerAssigned"&&
+    handler.LastUri?.AbsolutePath==$"/api/units/{id}"&&handler.LastAuth=="Bearer fake-token","unit details API ownership DTO and authenticated URI");
+var dashboardUnits=await api.GetUnitsAsync();
+Check(dashboardUnits.Count==1&&dashboardUnits[0].DealerName=="Dealer A"&&dashboardUnits[0].SalespersonName=="Seller A"&&
+    handler.LastUri?.AbsolutePath=="/api/units","dashboard API ownership names round-trip");
+Task<string> RenderCard(UnitDto unit, MeasurementDto? latest=null) => renderer.Dispatcher.InvokeAsync(async () =>
+    (await renderer.RenderComponentAsync<DashboardUnitCard>(ParameterView.FromDictionary(new Dictionary<string,object?>
+    { ["Unit"]=unit, ["Latest"]=latest }))).ToHtmlString());
+html=await RenderCard(new UnitDto{UnitName="Assigned tank",DealerName="Dealer A",CustomerName="Customer A",SalespersonName="Seller A",OwnershipStatus="CustomerAssigned"},
+    new MeasurementDto{FillPercentage=62,MeasuredAt=DateTime.UtcNow.AddMinutes(-5)});
+Check(html.Contains("Assigned tank")&&html.Contains("Dealer A")&&html.Contains("Customer A")&&html.Contains("Seller A")&&
+    html.Contains("62% Full")&&html.Contains("View Data"),"dashboard card displays owner names beside live fill level without opening unit");
+Check(!html.Contains("In Inventory")&&!html.Contains("Ownership needs review"),"assigned dashboard card does not show misleading inventory status");
+html=await RenderCard(new UnitDto{UnitName="Stock tank",OwnershipStatus="InInventory"});
+Check(html.Contains("In Inventory")&&html.Contains("No measurements yet")&&!html.Contains("Unassigned"),"inventory status visible even before first measurement");
+html=await RenderCard(new UnitDto{MacAddress="001122334455",OwnershipStatus="InInventory"});
+Check(html.Contains("001122334455")&&!html.Contains("Unnamed Unit"),"unnamed inventory tank is identifiable by MAC on dashboard");
+html=await RenderCard(new UnitDto{DealerName="Dealer A",OwnershipStatus="DealerStock",SalespersonName="Seller A"});
+Check(html.Contains("Dealer Stock")&&html.Contains("Seller A")&&html.Contains("Unassigned")&&!html.Contains("In Inventory"),"dealer stock shows dealer and seller with unassigned customer");
+html=await RenderCard(new UnitDto{OwnershipStatus="ReviewRequired",DealerName="Dealer A"});
+Check(html.Contains("Ownership needs review")&&html.Contains("Not verified")&&!html.Contains("In Inventory"),"unresolved ownership is clearly distinguished from stock");
+html=await RenderCard(new UnitDto{UnitName="Previous backend"});
+Check(html.Contains("Ownership information unavailable")&&!html.Contains("In Inventory"),"missing ownership DTO is not assumed to be inventory");
+html=await RenderCard(new UnitDto{OwnershipStatus="CustomerAssigned",DealerName="<script>test</script>",CustomerName="A&B"});
+Check(!html.Contains("<script>")&&html.Contains("&lt;script&gt;")&&html.Contains("A&amp;B"),"ownership names are HTML encoded");
+var managementHandler = new ManagementMock();
+var managementApi = new ApiService(new HttpClient(managementHandler) { BaseAddress = new Uri("http://127.0.0.1:55155/") });
+managementApi.SetToken("fixture-token");
+var sellers = await managementApi.GetSalespersonsAsync();
+Check(sellers.Count == 1 && sellers[0].AssignedUnitCount == 1 && managementHandler.LastPath == "/api/dealer/salespersons", "dealer roster API and count DTO");
+var createdSeller = await managementApi.CreateSalespersonAsync(new() { Name="New seller", Email="fixture@example.invalid", TempPassword="TestOnly!123" });
+using (var request = JsonDocument.Parse(managementHandler.LastBody!))
+{
+    Check(createdSeller?.Role == "Salesperson" && managementHandler.LastMethod == HttpMethod.Post &&
+        request.RootElement.GetProperty("name").GetString() == "New seller" && !request.RootElement.TryGetProperty("role",out _) &&
+        !request.RootElement.TryGetProperty("dealerId",out _), "seller creation sends only allowed fields");
+}
+await managementApi.SetUnitSalespersonAsync(managementHandler.UnitId, managementHandler.SellerId);
+Check(managementHandler.LastMethod == HttpMethod.Put && managementHandler.LastPath == $"/api/dealer/units/{managementHandler.UnitId}/salesperson" &&
+    JsonDocument.Parse(managementHandler.LastBody!).RootElement.GetProperty("salespersonAccountId").GetGuid() == managementHandler.SellerId, "dealer responsibility assignment uses scoped PUT");
+await managementApi.SetUnitSalespersonAsync(managementHandler.UnitId, null);
+Check(JsonDocument.Parse(managementHandler.LastBody!).RootElement.GetProperty("salespersonAccountId").ValueKind == JsonValueKind.Null, "responsibility removal sends explicit JSON null");
+var destinations = await managementApi.GetSalespersonCustomerAccountsAsync();
+Check(destinations.Count == 1 && destinations[0].CustomerName == "Fixture customer" && managementHandler.LastPath == "/api/salesperson/customer-accounts", "salesperson receives only customer destination DTO");
+await managementApi.AssignUnitAsSalespersonAsync(new() { MacAddress="001122334455", AccountId=managementHandler.CustomerAccountId });
+Check(managementHandler.LastPath == "/api/salesperson/units/assign" && managementHandler.LastMethod == HttpMethod.Post &&
+    JsonDocument.Parse(managementHandler.LastBody!).RootElement.GetProperty("accountId").GetGuid() == managementHandler.CustomerAccountId, "salesperson assignment uses separate role endpoint");
+await managementApi.UpdateUnitDetailsAsync(managementHandler.UnitId, new() { UnitName="Renamed", Location="" });
+Check(managementHandler.LastPath == $"/api/units/{managementHandler.UnitId}/details" && managementHandler.LastMethod == HttpMethod.Patch &&
+    JsonDocument.Parse(managementHandler.LastBody!).RootElement.GetProperty("location").GetString() == "", "metadata update supports explicit clearing");
+var customerCreated = await managementApi.CreateAccountAsync(new() { Role=AccountRole.Customer, Name="Customer name", Email="fixture@example.invalid", TempPassword="TestOnly!123", CustomerId=managementHandler.CustomerId }, asDealer:true);
+Check(customerCreated?.Role == "Customer" && managementHandler.LastPath == "/api/dealer/accounts", "customer account creation response string matches frontend DTO");
+var managementServices = new ServiceCollection().AddLogging().AddSingleton(managementApi)
+    .AddSingleton<NavigationManager, TestNavigationManager>().BuildServiceProvider();
+await using var managementRenderer = new HtmlRenderer(managementServices, managementServices.GetRequiredService<ILoggerFactory>());
+Task<string> RenderManagement(AccountRole role, Guid? selected) => managementRenderer.Dispatcher.InvokeAsync(async () =>
+    (await managementRenderer.RenderComponentAsync<UnitManagementPanel>(ParameterView.FromDictionary(new Dictionary<string,object?>
+    { ["Role"]=role, ["InitialUnitId"]=selected }))).ToHtmlString());
+html = await RenderManagement(AccountRole.Dealer, managementHandler.UnitId);
+Check(html.Contains("Create salesperson") && html.Contains("Your salespersons") && html.Contains("Fixture seller") && html.Contains("Save responsibility"), "dealer panel renders seller creation, roster and responsibility editor");
+Check(html.Contains("Fixture tank") && html.Contains("Assign customer") && html.Contains("Save details") && html.Contains("Fixture customer"), "dealer can manage selected unit and customer in rendered panel");
+managementHandler.Requests.Clear();
+html = await RenderManagement(AccountRole.Salesperson, managementHandler.UnitId);
+Check(html.Contains("My assigned units") && html.Contains("Fixture tank") && html.Contains("Assign customer") && html.Contains("Save details"), "salesperson panel renders own unit editing and customer assignment");
+Check(!html.Contains("Create salesperson") && !html.Contains("Save responsibility") && !html.Contains("Filter by salesperson") &&
+    managementHandler.Requests.All(path => !path.StartsWith("/api/dealer/")), "salesperson UI has no dealer management controls or requests");
+html = await RenderManagement(AccountRole.Salesperson, Guid.NewGuid());
+Check(!html.Contains("Save details") && !html.Contains("Assign customer"), "foreign deep-link unit cannot select a management editor");
+managementHandler.Requests.Clear();
+html = await RenderManagement(AccountRole.Customer, managementHandler.UnitId);
+Check(html.Contains("Not authorized") && managementHandler.Requests.Count == 0, "customer cannot render management form or request admin data");
+var dealerId = managementHandler.DealerId;
+var foreignDealer = Guid.NewGuid();
+var dealerAccount = new AccountDto{Id=Guid.NewGuid(),Role=AccountRole.Dealer,DealerId=dealerId};
+var salesAccount = new AccountDto{Id=Guid.NewGuid(),Role=AccountRole.Salesperson,DealerId=dealerId};
+var localCustomer = new AccountDto{Id=Guid.NewGuid(),Role=AccountRole.Customer,CustomerId=managementHandler.CustomerId};
+var foreignCustomer = new AccountDto{Id=Guid.NewGuid(),Role=AccountRole.Customer,CustomerId=Guid.NewGuid()};
+var accounts = new[]{dealerAccount,salesAccount,localCustomer,foreignCustomer};
+var customerOrgs = new[]{new CustomerDto{Id=managementHandler.CustomerId,DealerId=dealerId},new CustomerDto{Id=foreignCustomer.CustomerId!.Value,DealerId=foreignDealer}};
+Check(OwnershipUi.AdminAssignmentTargets(new UnitDto{OwnershipStatus="InInventory"},accounts,customerOrgs).Select(a=>a.Id).SequenceEqual(new[]{dealerAccount.Id}), "inventory can only be allocated to dealer account in admin UI");
+Check(OwnershipUi.AdminAssignmentTargets(new UnitDto{DealerId=dealerId},accounts,customerOrgs).Select(a=>a.Id).ToHashSet().SetEquals(new[]{dealerAccount.Id,localCustomer.Id}), "admin target filtering excludes seller and cross-dealer customer");
+Check(OwnershipUi.OwnershipLabel("InInventory")=="In Inventory" && OwnershipUi.OwnershipLabel("ReviewRequired")=="Needs review", "admin unit selector shows readable and distinct ownership status");
+string Token(string role, bool pending) => new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(claims:new[]{new Claim(ClaimTypes.Role,role),new Claim("passwordResetRequired",pending?"true":"false")}));
+Check(OwnershipUi.Role(Token("Salesperson",true)) == "Salesperson" && OwnershipUi.StartPage(Token("Salesperson",true)) == "/change-password", "pending salesperson login always routes to password change");
+Check(OwnershipUi.StartPage(Token("Salesperson",false)) == "/dashboard" && !OwnershipUi.CanDeleteMeasurements("Salesperson") && OwnershipUi.CanDeleteMeasurements("Admin"), "normal seller login permits dashboard but not history deletion control");
 Console.WriteLine($"Passed {passed}/{passed} checks");
 class Mock : HttpMessageHandler {
  public Uri? LastUri; public string? LastAuth;
  protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage req,CancellationToken ct){
  LastUri=req.RequestUri;LastAuth=req.Headers.Authorization?.ToString();
- var json=LastUri!.AbsolutePath.EndsWith("device-status")?"{\"runMode\":2}":"{\"modeConfiguration\":{\"distanceDeltaMm\":25}}";
+ const string ownership="{\"dealerName\":\"Dealer A\",\"customerName\":\"Customer A\",\"salespersonName\":\"Seller A\",\"ownershipStatus\":\"CustomerAssigned\"}";
+ var json=LastUri!.AbsolutePath.EndsWith("device-status")?"{\"runMode\":2}":
+    LastUri.AbsolutePath.EndsWith("device-configuration")?"{\"modeConfiguration\":{\"distanceDeltaMm\":25}}":
+    LastUri.AbsolutePath=="/api/units"?"["+ownership+"]":ownership;
  return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent(json,Encoding.UTF8,"application/json")});
  }
+}
+class TestNavigationManager : NavigationManager
+{
+    public TestNavigationManager() => Initialize("http://localhost/", "http://localhost/dealer");
+    protected override void NavigateToCore(string uri, bool forceLoad) { }
+}
+class ManagementMock : HttpMessageHandler
+{
+    public Guid UnitId=Guid.NewGuid(), SellerId=Guid.NewGuid(), DealerId=Guid.NewGuid(), CustomerId=Guid.NewGuid(), CustomerAccountId=Guid.NewGuid();
+    public string? LastPath, LastBody;
+    public HttpMethod? LastMethod;
+    public List<string> Requests = [];
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
+    {
+        LastPath=req.RequestUri!.AbsolutePath; LastMethod=req.Method; LastBody=req.Content is null?null:await req.Content.ReadAsStringAsync(ct); Requests.Add(LastPath);
+        var unit = new UnitDto { Id=UnitId, MacAddress="001122334455", UnitName="Fixture tank", DealerId=DealerId, DealerName="Fixture dealer", CustomerId=CustomerId, CustomerName="Fixture customer", SalespersonAccountId=SellerId, SalespersonName="Fixture seller", OwnershipStatus="CustomerAssigned" };
+        object? body = null;
+        var status = HttpStatusCode.OK;
+        if (req.Method == HttpMethod.Get)
+            body = LastPath switch
+            {
+                "/api/units" => new[]{unit},
+                "/api/dealer/salespersons" => new[]{new SalespersonDto{Id=SellerId,Name="Fixture seller",Email="seller@example.invalid",AssignedUnitCount=1,PasswordResetRequired=true}},
+                "/api/dealer/customers" => new[]{new CustomerDto{Id=CustomerId,Name="Fixture customer",DealerId=DealerId}},
+                "/api/dealer/accounts" => new[]{new AccountDto{Id=CustomerAccountId,Role=AccountRole.Customer,CustomerId=CustomerId,Name="Customer account"},new AccountDto{Id=SellerId,Role=AccountRole.Salesperson,Name="Fixture seller"}},
+                "/api/salesperson/customer-accounts" => new[]{new CustomerAccountOption{Id=CustomerAccountId,CustomerId=CustomerId,CustomerName="Fixture customer",Name="Customer account"}},
+                _ => throw new Exception("Unexpected GET "+LastPath)
+            };
+        else if (LastPath == "/api/dealer/salespersons") { status=HttpStatusCode.Created; body=new AccountCreatedResponse{Id=SellerId,Role="Salesperson",PasswordResetRequired=true}; }
+        else if (LastPath == "/api/dealer/accounts") body=new AccountCreatedResponse{Id=CustomerAccountId,Role="Customer"};
+        else if (LastPath == "/api/salesperson/units/assign") body=unit;
+        else status=HttpStatusCode.NoContent;
+        return new HttpResponseMessage(status) { Content=body is null?null:new StringContent(JsonSerializer.Serialize(body,new JsonSerializerOptions(JsonSerializerDefaults.Web)),Encoding.UTF8,"application/json") };
+    }
 }
