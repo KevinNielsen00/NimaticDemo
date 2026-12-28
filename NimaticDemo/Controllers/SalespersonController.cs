@@ -34,7 +34,7 @@ public class SalespersonController(AppDbContext db) : ControllerBase
         // Only the fields needed to choose a destination; never passwords,
         // email addresses or accounts belonging to a different dealer.
         var accounts = await db.Accounts
-            .Where(a => a.Role == AccountRole.Customer && a.Customer != null &&
+            .Where(a => a.IsActive && a.Role == AccountRole.Customer && a.Customer != null &&
                 a.Customer.DealerId == dealerId && (a.DealerId == null || a.DealerId == dealerId))
             .OrderBy(a => a.Customer!.Name).ThenBy(a => a.Name).ThenBy(a => a.Id)
             .Select(a => new { a.Id, a.Name, a.CustomerId, CustomerName = a.Customer!.Name })

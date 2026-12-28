@@ -6,7 +6,6 @@ using Backend.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
-using System.Text;
 
 namespace Backend.Controllers;
 
@@ -59,8 +58,11 @@ public class DealerController : ControllerBase
         var dealerId = await GetDealerIdAsync();
         if (dealerId == null) return Forbid();
 
+        if (!AccountManagementService.ValidIdentity(dto.Name, dto.Email) || !AccountManagementService.ValidTemporaryPassword(dto.TempPassword))
+            return BadRequest("A valid name, email and temporary password are required.");
         var email = dto.Email.Trim().ToLowerInvariant();
         await using var transaction = await AccountCreationGuard.BeginAsync(_db);
+        if (await GetDealerIdAsync() != dealerId) return Forbid();
         if (await AccountCreationGuard.EmailExistsAsync(_db, email))
             return BadRequest("Email already exists.");
 
@@ -74,7 +76,7 @@ public class DealerController : ControllerBase
             return BadRequest("A valid customer in this dealer is required.");
         var account = new Account
         {
-            Name = dto.Name,
+            Name = dto.Name.Trim(),
             Email = email,
             PasswordHash = BCrypt.Net.BCrypt.HashPassword(dto.TempPassword),
             Role = AccountRole.Customer,
@@ -95,13 +97,13 @@ public class DealerController : ControllerBase
         var dealerId = await GetDealerIdAsync();
         if (dealerId is null) return Forbid();
 
-        if (string.IsNullOrWhiteSpace(dto.Name) || string.IsNullOrWhiteSpace(dto.TempPassword) ||
-            Encoding.UTF8.GetByteCount(dto.TempPassword) > 72 || dto.TempPassword.Contains('\0'))
+        if (!AccountManagementService.ValidIdentity(dto.Name, dto.Email) || !AccountManagementService.ValidTemporaryPassword(dto.TempPassword))
             return BadRequest("A name and a valid temporary password of 8 to 72 UTF-8 bytes are required.");
 
         var email = dto.Email.Trim().ToLowerInvariant();
         // The dealer and role are derived from the authenticated account, never the request.
         await using var transaction = await AccountCreationGuard.BeginAsync(_db);
+        if (await GetDealerIdAsync() != dealerId) return Forbid();
         if (await AccountCreationGuard.EmailExistsAsync(_db, email))
             return Conflict("Email already exists.");
 
@@ -133,7 +135,7 @@ public class DealerController : ControllerBase
         var units = UnitAccess.Scope(_db, actor);
         var salespersons = await Salespersons(dealerId)
             .OrderBy(a => a.Name).ThenBy(a => a.Id)
-            .Select(a => new { a.Id, a.Name, a.Email, a.PasswordResetRequired,
+            .Select(a => new { a.Id, a.Name, a.Email, a.PasswordResetRequired, a.IsActive, Version = a.TokenVersion,
                 AssignedUnitCount = units.Count(u => u.SalespersonAccountId == a.Id) })
             .ToListAsync();
         return Ok(salespersons);
@@ -167,7 +169,7 @@ public class DealerController : ControllerBase
         if (unit is null) return NotFound("Unit not found.");
 
         var sellerId = dto.SalespersonAccountId;
-        var eligible = Salespersons(dealerId);
+        var eligible = Salespersons(dealerId).Where(a => a.IsActive);
         if (sellerId.HasValue && !await eligible.AnyAsync(a => a.Id == sellerId))
             return NotFound("Salesperson not found.");
 
@@ -193,11 +195,34 @@ public class DealerController : ControllerBase
                         (a.Role == AccountRole.Customer && a.CustomerId.HasValue &&
                          (a.DealerId == null || a.DealerId == dealerId) &&
                          _db.Customers.Any(c => c.Id == a.CustomerId && c.DealerId == dealerId)))
-            .Select(a => new { a.Id, a.Email, a.Name, a.Role, a.DealerId, a.CustomerId })
+            .Select(a => new { a.Id, a.Email, a.Name, a.Role, a.DealerId, a.CustomerId,
+                DealerName = a.Dealer == null ? null : a.Dealer.Name,
+                CustomerName = a.Customer == null ? null : a.Customer.Name,
+                a.IsActive, a.PasswordResetRequired, Version = a.TokenVersion,
+                CanManage = a.Role != AccountRole.Dealer, CanDeactivate = a.Role != AccountRole.Dealer })
             .ToListAsync();
 
         return Ok(accounts);
     }
+
+    [HttpPut("accounts/{accountId:guid}")]
+    public async Task<IActionResult> UpdateAccount(Guid accountId, UpdateAccountDto dto) =>
+        ManagementResult(await AccountManagementService.UpdateAsync(_db, User, accountId, dto));
+
+    [HttpPut("accounts/{accountId:guid}/status")]
+    public async Task<IActionResult> SetAccountStatus(Guid accountId, SetAccountStatusDto dto) =>
+        ManagementResult(await AccountManagementService.SetStatusAsync(_db, User, accountId, dto));
+
+    [HttpPut("accounts/{accountId:guid}/password-reset")]
+    public async Task<IActionResult> ResetAccountPassword(Guid accountId, ResetAccountPasswordDto dto) =>
+        ManagementResult(await AccountManagementService.ResetPasswordAsync(_db, User, accountId, dto));
+
+    [HttpGet("accounts/{accountId:guid}/assigned-units")]
+    public async Task<IActionResult> GetManagedAccountUnits(Guid accountId) =>
+        ManagementResult(await AccountManagementService.AssignedUnitsAsync(_db, User, accountId));
+
+    private IActionResult ManagementResult(AccountManagementResult result) => result.StatusCode == 204 ?
+        NoContent() : StatusCode(result.StatusCode, result.Data ?? result.Message);
 
     [HttpPost("units/assign")]
     public async Task<IActionResult> AssignUnit([FromBody] AssignUnitDto dto)

@@ -4,8 +4,8 @@ using Microsoft.EntityFrameworkCore.Storage;
 
 namespace Backend.Services;
 
-// Serialize account creation across all API roles so concurrent requests
-// cannot both pass the email availability check. A database unique constraint
+// Serialize account creation and administration across all API roles so concurrent
+// requests cannot both pass email availability or last-active-admin checks. A database unique constraint
 // still belongs in a separate migration after reviewing legacy duplicates.
 public static class AccountCreationGuard
 {
@@ -24,6 +24,6 @@ public static class AccountCreationGuard
         }
     }
 
-    public static Task<bool> EmailExistsAsync(AppDbContext db, string email) =>
-        db.Accounts.AnyAsync(a => a.Email.ToLower() == email);
+    public static Task<bool> EmailExistsAsync(AppDbContext db, string email, Guid? exceptId = null) =>
+        db.Accounts.AnyAsync(a => a.Email.ToLower() == email && (!exceptId.HasValue || a.Id != exceptId.Value));
 }

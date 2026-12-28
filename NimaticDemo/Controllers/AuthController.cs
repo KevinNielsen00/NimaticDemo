@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using System.Security.Claims;
+using System.Text;
 
 namespace Backend.Controllers;
 
@@ -34,7 +35,7 @@ public class AuthController : ControllerBase
         var email = dto.Email.Trim().ToLower();
 
         var account = await _db.Accounts.FirstOrDefaultAsync(a => a.Email == email);
-        if (account == null)
+        if (account == null || !account.IsActive)
             return Unauthorized("Forkert email eller password.");
 
         var passwordValid = BCrypt.Net.BCrypt.Verify(dto.Password, account.PasswordHash);
@@ -52,14 +53,15 @@ public class AuthController : ControllerBase
     }
 
     [Authorize]
+    [AllowPasswordReset]
     [HttpPut("change-password")]
     public async Task<IActionResult> ChangePassword([FromBody] ChangePasswordDto dto)
     {
         if (string.IsNullOrWhiteSpace(dto.NewPassword))
             return BadRequest("New password is required.");
 
-        if (dto.NewPassword.Length < 8)
-            return BadRequest("New password must be at least 8 characters.");
+        if (dto.NewPassword.Length < 8 || Encoding.UTF8.GetByteCount(dto.NewPassword) > 72 || dto.NewPassword.Contains('\0'))
+            return BadRequest("New password must be at least 8 characters and no more than 72 UTF-8 bytes.");
 
         var sub = User.FindFirstValue(ClaimTypes.NameIdentifier)
                   ?? User.FindFirstValue(System.IdentityModel.Tokens.Jwt.JwtRegisteredClaimNames.Sub);
@@ -69,7 +71,7 @@ public class AuthController : ControllerBase
 
         var account = await _db.Accounts.FindAsync(userId);
 
-        if (account == null)
+        if (account == null || !AccountSession.Matches(account, User, allowPasswordReset: true))
             return Unauthorized();
 
         if (!account.PasswordResetRequired)
@@ -83,8 +85,9 @@ public class AuthController : ControllerBase
 
         account.PasswordHash = BCrypt.Net.BCrypt.HashPassword(dto.NewPassword);
         account.PasswordResetRequired = false;
-
-        await _db.SaveChangesAsync();
+        account.TokenVersion = checked(account.TokenVersion + 1);
+        try { await _db.SaveChangesAsync(); }
+        catch (DbUpdateConcurrencyException) { return Unauthorized(); }
 
         return NoContent();
     }

@@ -85,10 +85,13 @@ public class AdminController : ControllerBase
     public async Task<IActionResult> CreateAccount([FromBody] CreateAccountDto dto)
     {
         if (!await IsCurrentAdminAsync()) return Forbid();
+        if (!AccountManagementService.ValidIdentity(dto.Name, dto.Email) || !AccountManagementService.ValidTemporaryPassword(dto.TempPassword))
+            return BadRequest("A valid name, email and temporary password are required.");
         try
         {
             var email = dto.Email.Trim().ToLowerInvariant();
             await using var transaction = await AccountCreationGuard.BeginAsync(_db);
+            if (!await IsCurrentAdminAsync()) return Forbid();
             if (await AccountCreationGuard.EmailExistsAsync(_db, email))
                 return BadRequest("Email already exists.");
 
@@ -116,7 +119,7 @@ public class AdminController : ControllerBase
             }
             var account = new Account
             {
-                Name = dto.Name,
+                Name = dto.Name.Trim(),
                 Email = email,
                 PasswordHash = BCrypt.Net.BCrypt.HashPassword(dto.TempPassword),
                 Role = dto.Role,
@@ -140,7 +143,8 @@ public class AdminController : ControllerBase
     [HttpGet("accounts")]
     public async Task<IActionResult> GetAccounts([FromQuery] Guid? dealerId = null, [FromQuery] Guid? customerId = null)
     {
-        if (!await IsCurrentAdminAsync()) return Forbid();
+        var actor = await UnitAccess.CurrentAccountAsync(_db, User);
+        if (actor?.Role != AccountRole.Admin) return Forbid();
         var q = _db.Accounts.AsQueryable();
 
         if (dealerId.HasValue)
@@ -156,11 +160,32 @@ public class AdminController : ControllerBase
             a.Name,
             a.Role,
             a.DealerId,
-            a.CustomerId
+            a.CustomerId,
+            a.IsActive, a.PasswordResetRequired, Version = a.TokenVersion,
+            CanManage = true, CanDeactivate = a.Id != actor.Id
         }).ToListAsync();
 
         return Ok(accounts);
     }
+
+    [HttpPut("accounts/{accountId:guid}")]
+    public async Task<IActionResult> UpdateAccount(Guid accountId, UpdateAccountDto dto) =>
+        ManagementResult(await AccountManagementService.UpdateAsync(_db, User, accountId, dto));
+
+    [HttpPut("accounts/{accountId:guid}/status")]
+    public async Task<IActionResult> SetAccountStatus(Guid accountId, SetAccountStatusDto dto) =>
+        ManagementResult(await AccountManagementService.SetStatusAsync(_db, User, accountId, dto));
+
+    [HttpPut("accounts/{accountId:guid}/password-reset")]
+    public async Task<IActionResult> ResetAccountPassword(Guid accountId, ResetAccountPasswordDto dto) =>
+        ManagementResult(await AccountManagementService.ResetPasswordAsync(_db, User, accountId, dto));
+
+    [HttpGet("accounts/{accountId:guid}/assigned-units")]
+    public async Task<IActionResult> GetManagedAccountUnits(Guid accountId) =>
+        ManagementResult(await AccountManagementService.AssignedUnitsAsync(_db, User, accountId));
+
+    private IActionResult ManagementResult(AccountManagementResult result) => result.StatusCode == 204 ?
+        NoContent() : StatusCode(result.StatusCode, result.Data ?? result.Message);
 
     [HttpPost("units/assign")]
     public async Task<IActionResult> AssignUnit([FromBody] AssignUnitDto dto)

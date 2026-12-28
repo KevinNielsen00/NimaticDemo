@@ -88,7 +88,7 @@ await using(var db=new AppDbContext(options)){
     {
         var recipientIds=await UnitAccess.MeasurementRecipients(db,unitId).Select(a=>a.Id).ToListAsync();
         foreach(var account in accounts)
-            matches &= recipientIds.Contains(account.Id)==(! (account.Role==AccountRole.Salesperson && account.PasswordResetRequired) && await UnitAccess.Scope(db,account).AnyAsync(u=>u.Id==unitId));
+            matches &= recipientIds.Contains(account.Id)==await UnitAccess.Scope(db,account).AnyAsync(u=>u.Id==unitId);
     }
     Check("SignalR recipients match REST access across organization and legacy fixtures",matches);
 }
@@ -105,7 +105,9 @@ builder.Services.Configure<Microsoft.AspNetCore.DataProtection.KeyManagement.Key
     options => options.XmlRepository = new TestXmlRepository());
 builder.Services.AddControllers().AddApplicationPart(typeof(UnitsController).Assembly);
 await using var app=builder.Build();
+app.UseRouting();
 app.UseAuthentication();
+app.UseMiddleware<AccountSessionMiddleware>();
 app.UseAuthorization();
 app.MapControllers();
 await app.StartAsync();
@@ -271,10 +273,10 @@ try {
     await Call("Legacy direct claim disabled",HttpMethod.Post,"/api/units/claim",customerA,HttpStatusCode.Gone,new { current.MacAddress });
     await Call("Untrusted self-registration disabled",HttpMethod.Post,"/api/auth/register",null,HttpStatusCode.Gone,
         new { CustomerId=ca.Id, Email="never-created@example.invalid", Password="test-only", Name="Test" });
-    await Call("Stale admin token cannot administer units",HttpMethod.Post,"/api/admin/units/assign",customerA,HttpStatusCode.Forbidden,
+    await Call("Stale admin token cannot administer units",HttpMethod.Post,"/api/admin/units/assign",customerA,HttpStatusCode.Unauthorized,
         new { inventory.MacAddress, AccountId=dealerA.Id },"Admin");
     await Call("Stale admin token cannot remove account assignment",HttpMethod.Delete,
-        $"/api/admin/accounts/{customerA.Id}/units/{current.Id}",customerA,HttpStatusCode.Forbidden,role:"Admin");
+        $"/api/admin/accounts/{customerA.Id}/units/{current.Id}",customerA,HttpStatusCode.Unauthorized,role:"Admin");
     await Call("Dealer claim cannot override current database organization",HttpMethod.Post,"/api/dealer/units/assign",dealerA,HttpStatusCode.NotFound,
         new { other.MacAddress, AccountId=customerB.Id },dealerClaim:dbb.Id);
     await Assign("Dealer cannot take other dealer unit",dealerA,other,customerA,HttpStatusCode.NotFound);
@@ -350,7 +352,7 @@ try {
     await Call("Unauthenticated seller creation rejected", HttpMethod.Post, salespersons, null, HttpStatusCode.Unauthorized, create);
     await Call("Customer cannot create sellers", HttpMethod.Post, salespersons, customerA, HttpStatusCode.Forbidden, create);
     await Call("Salesperson cannot create sellers", HttpMethod.Post, salespersons, sellerA, HttpStatusCode.Forbidden, create);
-    await Call("Stale dealer role cannot create sellers", HttpMethod.Post, salespersons, customerA, HttpStatusCode.Forbidden, create, "Dealer");
+    await Call("Stale dealer role cannot create sellers", HttpMethod.Post, salespersons, customerA, HttpStatusCode.Unauthorized, create, "Dealer");
     await Call("Dealer rejects short temporary password", HttpMethod.Post, salespersons, dealerA, HttpStatusCode.BadRequest,
         new { Name = "Seller", Email = newEmail, TempPassword = "short" });
     await Call("Dealer rejects oversized UTF-8 bcrypt password", HttpMethod.Post, salespersons, dealerA, HttpStatusCode.BadRequest,
@@ -413,7 +415,7 @@ try {
     await Call("Missing seller property cannot clear responsibility", HttpMethod.Put, Responsibility(old), dealerA, HttpStatusCode.BadRequest, new { });
     await Call("Dealer assigns first seller", HttpMethod.Put, Responsibility(old), dealerA, HttpStatusCode.NoContent, Seller(newSeller.Id));
     await Status("Temporary-password seller cannot access assigned unit", old.Id, "device-status", newSeller, HttpStatusCode.Unauthorized);
-    await Call("Temporary-password seller cannot list customer destinations", HttpMethod.Get, "/api/salesperson/customer-accounts", newSeller, HttpStatusCode.Forbidden);
+    await Call("Temporary-password seller cannot list customer destinations", HttpMethod.Get, "/api/salesperson/customer-accounts", newSeller, HttpStatusCode.Unauthorized);
     await Call("Dealer can assign same seller to another unit", HttpMethod.Put, Responsibility(inventory), dealerA, HttpStatusCode.NoContent, Seller(newSeller.Id));
     sellerList = await GetJson(salespersons, dealerA);
     Check("Seller list counts assigned units", sellerList.EnumerateArray().Single(a => a.GetProperty("id").GetGuid() == newSeller.Id)
@@ -473,6 +475,94 @@ try {
             untouched.AccountId == customerA.Id && untouched.CustomerId == ca.Id && untouched.DealerId == da.Id);
         Check("Responsibility changes preserve measurement history", await verify.Measurements.AnyAsync(m => m.UnitId == old.Id && m.Depth == 44));
     }
+    string Manage(Account target, bool asDealer=true) => $"/api/{(asDealer?"dealer":"admin")}/accounts/{target.Id}";
+    object Active(bool isActive,long version=1) => new { IsActive=isActive, ExpectedVersion=version };
+    object Edit(string name,string email,long version=1) => new { Name=name, Email=email, ExpectedVersion=version };
+    object Reset(string password,long version=1) => new { TempPassword=password, ExpectedVersion=version };
+    var dealerAccounts=await GetJson("/api/dealer/accounts",dealerA);
+    var adminAccounts=await GetJson("/api/admin/accounts",admin);
+    Check("Account lists expose status, concurrency version and management permission without hash",
+        dealerAccounts.EnumerateArray().Single(a=>a.GetProperty("id").GetGuid()==newSeller.Id).GetProperty("canManage").GetBoolean() &&
+        !dealerAccounts.EnumerateArray().Single(a=>a.GetProperty("id").GetGuid()==dealerA.Id).GetProperty("canManage").GetBoolean() &&
+        adminAccounts.EnumerateArray().Single(a=>a.GetProperty("id").GetGuid()==admin.Id).GetProperty("isActive").GetBoolean() &&
+        !adminAccounts.EnumerateArray().Single(a=>a.GetProperty("id").GetGuid()==admin.Id).GetProperty("canDeactivate").GetBoolean() &&
+        !adminAccounts.GetRawText().Contains("passwordHash",StringComparison.OrdinalIgnoreCase));
+    Check("Dealer account list returns verified organization display names",
+        dealerAccounts.EnumerateArray().Single(a=>a.GetProperty("id").GetGuid()==newSeller.Id).GetProperty("dealerName").GetString()==da.Name&&
+        dealerAccounts.EnumerateArray().Single(a=>a.GetProperty("id").GetGuid()==customerA.Id).GetProperty("customerName").GetString()==ca.Name);
+    await Call("Unauthenticated account management denied",HttpMethod.Put,Manage(newSeller),null,HttpStatusCode.Unauthorized,Edit("Other",newSeller.Email));
+    await Call("Customer cannot administer seller",HttpMethod.Put,Manage(newSeller),customerA,HttpStatusCode.Forbidden,Edit("Other",newSeller.Email));
+    await Call("Salesperson cannot administer customer",HttpMethod.Put,Manage(customerA),sellerA,HttpStatusCode.Forbidden,Edit("Other",customerA.Email));
+    await Call("Dealer cannot edit other dealer seller",HttpMethod.Put,Manage(sellerB),dealerA,HttpStatusCode.NotFound,Edit("Other",sellerB.Email));
+    await Call("Dealer cannot reset other dealer customer's password",HttpMethod.Put,Manage(customerB)+"/password-reset",dealerA,HttpStatusCode.NotFound,Reset(tempPassword));
+    await Call("Dealer cannot deactivate peer dealer account",HttpMethod.Put,Manage(dealerA)+"/status",dealerA,HttpStatusCode.NotFound,Active(false));
+    await Call("Dealer cannot reset admin",HttpMethod.Put,Manage(admin)+"/password-reset",dealerA,HttpStatusCode.NotFound,Reset(tempPassword));
+    await Call("Dealer cannot inspect foreign account assignments",HttpMethod.Get,Manage(sellerB)+"/assigned-units",dealerA,HttpStatusCode.NotFound);
+    await Call("Admin cannot deactivate own account",HttpMethod.Put,Manage(admin,false)+"/status",admin,HttpStatusCode.Conflict,Active(false));
+    await Call("Missing status cannot disable account",HttpMethod.Put,Manage(newSeller)+"/status",dealerA,HttpStatusCode.BadRequest,new{ExpectedVersion=1});
+    await Call("Missing expected version rejected",HttpMethod.Put,Manage(newSeller)+"/status",dealerA,HttpStatusCode.BadRequest,new{IsActive=false});
+    await Call("Overposted role rejected by update DTO",HttpMethod.Put,Manage(newSeller),dealerA,HttpStatusCode.BadRequest,new{Name="Other",Email=newSeller.Email,ExpectedVersion=1,Role="Admin"});
+    await Call("Invalid email rejected",HttpMethod.Put,Manage(newSeller),dealerA,HttpStatusCode.BadRequest,Edit("Other","invalid"));
+    await Call("Duplicate case-insensitive email rejected across organizations",HttpMethod.Put,Manage(newSeller),dealerA,HttpStatusCode.Conflict,Edit("Other",customerB.Email.ToUpperInvariant()));
+    await Call("Invalid temporary password rejected",HttpMethod.Put,Manage(newSeller)+"/password-reset",dealerA,HttpStatusCode.BadRequest,Reset(new string('æ',40)));
+    var renamedEmail=$"updated-{Guid.NewGuid():N}@example.invalid";
+    await Call("Dealer edits own salesperson identity",HttpMethod.Put,Manage(newSeller),dealerA,HttpStatusCode.NoContent,Edit("  Renamed seller  ",renamedEmail.ToUpperInvariant()));
+    Check("Seller dashboard ownership name updates",(await ReadUnit(inventory,dealerA)).SalespersonName=="Renamed seller");
+    await Call("Stale version cannot overwrite identity",HttpMethod.Put,Manage(newSeller),dealerA,HttpStatusCode.Conflict,Edit("Stale",newSeller.Email));
+    await Call("Unchanged identity is idempotent",HttpMethod.Put,Manage(newSeller),dealerA,HttpStatusCode.NoContent,Edit("Renamed seller",renamedEmail,2));
+    await Call("Dealer deactivates own salesperson",HttpMethod.Put,Manage(newSeller)+"/status",dealerA,HttpStatusCode.NoContent,Active(false,2));
+    await Call("Dealer deactivates own customer",HttpMethod.Put,Manage(secondCustomer)+"/status",dealerA,HttpStatusCode.NoContent,Active(false));
+    await Call("Admin deactivates dealer",HttpMethod.Put,Manage(dealerB,false)+"/status",admin,HttpStatusCode.NoContent,Active(false));
+    await Call("Inactive salesperson cannot receive new responsibility", HttpMethod.Put, Responsibility(old), dealerA, HttpStatusCode.NotFound, Seller(newSeller.Id));
+    await Call("Inactive customer account cannot receive a unit", HttpMethod.Post, "/api/dealer/units/assign", dealerA, HttpStatusCode.NotFound, new { old.MacAddress, AccountId=secondCustomer.Id });
+    await Call("Inactive dealer account cannot receive a unit", HttpMethod.Post, "/api/admin/units/assign", admin, HttpStatusCode.NotFound, new { old.MacAddress, AccountId=dealerB.Id });
+    var activeDestinations=await GetJson("/api/salesperson/customer-accounts",sellerA);
+    Check("Inactive account excluded from salesperson destinations",!activeDestinations.EnumerateArray().Any(a=>a.GetProperty("id").GetGuid()==secondCustomer.Id));
+    var inactiveAssignments=await GetJson($"{salespersons}/{newSeller.Id}/units",dealerA);
+    Check("Inactive salesperson remains visible with existing responsibility",inactiveAssignments.EnumerateArray().Any(a=>a.GetProperty("id").GetGuid()==inventory.Id));
+    var managedUnits=await GetJson(Manage(newSeller)+"/assigned-units",dealerA);
+    Check("Management assigned units include inactive salesperson responsibility",managedUnits.EnumerateArray().Any(a=>a.GetProperty("id").GetGuid()==inventory.Id));
+    var adminManagedUnits=await GetJson(Manage(newSeller,false)+"/assigned-units",admin);
+    Check("Admin may inspect same inactive seller assignments",adminManagedUnits.EnumerateArray().Any(a=>a.GetProperty("id").GetGuid()==inventory.Id));
+    await Status("Inactive dealer cannot use existing token",other.Id,"device-status",dealerB,HttpStatusCode.Unauthorized);
+    using(var verify=new AppDbContext(options))
+    {
+        var recipientIds=await UnitAccess.MeasurementRecipients(verify,inventory.Id).Select(a=>a.Id).ToListAsync();
+        Check("Inactive seller excluded from live recipients without losing responsibility",!recipientIds.Contains(newSeller.Id));
+    }
+    var beforeInactiveTransfer=await ReadUnit(inventory,dealerA);
+    await Call("Dealer transfers inactive seller responsibility to active colleague",HttpMethod.Put,Responsibility(inventory),dealerA,HttpStatusCode.NoContent,Seller(sellerA.Id));
+    var afterInactiveTransfer=await ReadUnit(inventory,dealerA);
+    Check("Transferring inactive seller preserves the customer and dealer",afterInactiveTransfer.SalespersonAccountId==sellerA.Id&&
+        afterInactiveTransfer.CustomerId==beforeInactiveTransfer.CustomerId&&afterInactiveTransfer.DealerId==beforeInactiveTransfer.DealerId&&afterInactiveTransfer.AccountId==beforeInactiveTransfer.AccountId);
+    await Call("Dealer resets inactive salesperson password without activating",HttpMethod.Put,Manage(newSeller)+"/password-reset",dealerA,HttpStatusCode.NoContent,Reset("Changed!Fixture2026",3));
+    using(var verify=new AppDbContext(options))
+    {
+        var a=await verify.Accounts.SingleAsync(a=>a.Id==newSeller.Id);
+        Check("Identity normalized, hashed reset persisted, role and organization unchanged",a.Email==renamedEmail&&a.Name=="Renamed seller"&&a.Role==AccountRole.Salesperson&&a.DealerId==da.Id&&a.CustomerId==null&&!a.IsActive&&a.PasswordResetRequired&&a.TokenVersion==4&&BCrypt.Net.BCrypt.Verify("Changed!Fixture2026",a.PasswordHash));
+    }
+    await Call("Admin reactivates salesperson",HttpMethod.Put,Manage(newSeller,false)+"/status",admin,HttpStatusCode.NoContent,Active(true,4));
+    var concurrentEditEmail=$"edit-create-{Guid.NewGuid():N}@example.invalid";
+    var edits=await Task.WhenAll(Send(HttpMethod.Put,Manage(otherSellerA),dealerA,Edit("Edited seller",concurrentEditEmail)),
+        Send(HttpMethod.Post,"/api/admin/accounts",admin,new{Name="Competing admin",Email=concurrentEditEmail,TempPassword=tempPassword,Role=AccountRole.Admin}));
+    try { Check("Concurrent creation and email edit cannot both succeed",edits.Count(r=>r.IsSuccessStatusCode)==1&&edits.Count(r=>r.StatusCode is HttpStatusCode.Conflict or HttpStatusCode.BadRequest)==1); }
+    finally { foreach(var r in edits) r.Dispose(); }
+    var otherAdmin=Make(AccountRole.Admin);
+    using(var verify=new AppDbContext(options))
+    {
+        // Remove the possible extra pending admin from the contention fixture only.
+        await verify.Accounts.Where(a=>a.Email==concurrentEditEmail&&a.Role==AccountRole.Admin).ExecuteDeleteAsync();
+        verify.Accounts.Add(otherAdmin); await verify.SaveChangesAsync();
+    }
+    var competing=await Task.WhenAll(Send(HttpMethod.Put,Manage(otherAdmin,false)+"/status",admin,Active(false)),
+        Send(HttpMethod.Put,Manage(admin,false)+"/status",otherAdmin,Active(false)));
+    try
+    {
+        using var verify=new AppDbContext(options);
+        Check("Concurrent reciprocal admin deactivation leaves one active admin",competing.Count(r=>r.StatusCode==HttpStatusCode.NoContent)==1&&
+            await verify.Accounts.CountAsync(a=>a.Role==AccountRole.Admin&&a.IsActive)==1);
+    }
+    finally { foreach(var r in competing) r.Dispose(); }
     Console.WriteLine($"API checks passed: {passed}");
 } finally{
     await app.StopAsync();
@@ -480,7 +570,7 @@ try {
 sealed class LocalTestAuth(IOptionsMonitor<AuthenticationSchemeOptions> options,ILoggerFactory logger,UrlEncoder encoder):AuthenticationHandler<AuthenticationSchemeOptions>(options,logger,encoder){
     protected override Task<AuthenticateResult> HandleAuthenticateAsync(){
         if(!Request.Headers.TryGetValue("X-Test-Account",out var a)||!Request.Headers.TryGetValue("X-Test-Role",out var r))return Task.FromResult(AuthenticateResult.NoResult());
-        var claims = new List<Claim>{new(ClaimTypes.NameIdentifier,a.ToString()),new(ClaimTypes.Role,r.ToString())};
+        var claims = new List<Claim>{new(ClaimTypes.NameIdentifier,a.ToString()),new(ClaimTypes.Role,r.ToString()),new(TokenService.TokenVersionClaim,"1")};
         if (Request.Headers.TryGetValue("X-Test-Dealer", out var dealer))
             claims.Add(new Claim("dealerId", dealer.ToString()));
         var user=new ClaimsPrincipal(new ClaimsIdentity(claims,Scheme.Name));

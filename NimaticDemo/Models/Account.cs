@@ -21,4 +21,10 @@ public class Account
     public List<Unit> Units { get; set; } = new();
 
     public bool PasswordResetRequired { get; set; } = false;
+
+    // Account lifecycle is independent of organization and unit ownership.
+    public bool IsActive { get; set; } = true;
+
+    // Increment on security-sensitive account changes to revoke older JWTs.
+    public long TokenVersion { get; set; } = 1;
 }

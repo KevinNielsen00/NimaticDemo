@@ -16,7 +16,11 @@ public sealed class SalespersonDto
     public string Email { get; set; } = "";
     public int AssignedUnitCount { get; set; }
     public bool PasswordResetRequired { get; set; }
+    public bool IsActive { get; set; } = true;
+    public long Version { get; set; }
 }
+
+public sealed record DealerRosterSnapshot(List<AccountDto> Accounts, List<CustomerDto> Customers);
 
 public sealed class CustomerAccountOption
 {

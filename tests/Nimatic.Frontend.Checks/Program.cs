@@ -140,6 +140,84 @@ var accounts = new[]{dealerAccount,salesAccount,localCustomer,foreignCustomer};
 var customerOrgs = new[]{new CustomerDto{Id=managementHandler.CustomerId,DealerId=dealerId},new CustomerDto{Id=foreignCustomer.CustomerId!.Value,DealerId=foreignDealer}};
 Check(OwnershipUi.AdminAssignmentTargets(new UnitDto{OwnershipStatus="InInventory"},accounts,customerOrgs).Select(a=>a.Id).SequenceEqual(new[]{dealerAccount.Id}), "inventory can only be allocated to dealer account in admin UI");
 Check(OwnershipUi.AdminAssignmentTargets(new UnitDto{DealerId=dealerId},accounts,customerOrgs).Select(a=>a.Id).ToHashSet().SetEquals(new[]{dealerAccount.Id,localCustomer.Id}), "admin target filtering excludes seller and cross-dealer customer");
+dealerAccount.IsActive=false;
+Check(!OwnershipUi.AdminAssignmentTargets(new UnitDto{DealerId=dealerId},accounts,customerOrgs).Any(a=>a.Id==dealerAccount.Id),"inactive dealer hidden from admin assignment destinations");
+dealerAccount.IsActive=true;
+var managedAccounts=await managementApi.GetAccountsAsync();
+Check(managedAccounts.Count==3 && managedAccounts.Single(a=>a.Id==managementHandler.CustomerAccountId) is { IsActive:false, Version:4, CanManage:true, PasswordResetRequired:true },"admin account lifecycle DTO round-trips");
+var managedUnits=await managementApi.GetManagedAccountUnitsAsync(managementHandler.SellerId);
+Check(managedUnits.Count==1 && managedUnits[0].Id==managementHandler.UnitId&&managementHandler.LastPath==$"/api/admin/accounts/{managementHandler.SellerId}/assigned-units","admin assignment preview uses dedicated GET endpoint");
+await managementApi.UpdateAccountAsync(managementHandler.SellerId,new(){Name="Renamed",Email="new@example.invalid",ExpectedVersion=3});
+var managedBody=JsonDocument.Parse(managementHandler.LastBody!).RootElement;
+Check(managementHandler.LastMethod==HttpMethod.Put&&managementHandler.LastPath==$"/api/admin/accounts/{managementHandler.SellerId}"&&managedBody.GetProperty("expectedVersion").GetInt64()==3&&!managedBody.TryGetProperty("role",out _),"admin identity update sends only version and editable identity");
+await managementApi.SetAccountStatusAsync(managementHandler.CustomerAccountId,new(){IsActive=true,ExpectedVersion=4});
+managedBody=JsonDocument.Parse(managementHandler.LastBody!).RootElement;
+Check(managementHandler.LastPath==$"/api/admin/accounts/{managementHandler.CustomerAccountId}/status"&&managedBody.GetProperty("isActive").GetBoolean()&&managedBody.GetProperty("expectedVersion").GetInt64()==4,"explicit status mutation carries expected version");
+await managementApi.ResetAccountPasswordAsync(managementHandler.SellerId,new(){TempPassword="Temporary!123",ExpectedVersion=3});
+managedBody=JsonDocument.Parse(managementHandler.LastBody!).RootElement;
+Check(managementHandler.LastPath==$"/api/admin/accounts/{managementHandler.SellerId}/password-reset"&&managedBody.GetProperty("tempPassword").GetString()=="Temporary!123"&&managedBody.GetProperty("expectedVersion").GetInt64()==3,"admin temporary password uses dedicated versioned API");
+var managerId=managementHandler.AdminId;
+var managementDealers=new List<DealerDto>{new(){Id=managementHandler.DealerId,Name="Fixture dealer"}};
+var managementCustomers=new List<CustomerDto>{new(){Id=managementHandler.CustomerId,Name="Fixture customer",DealerId=managementHandler.DealerId}};
+Task<string> RenderAccountManagement(AccountRole role, Guid? selected) => managementRenderer.Dispatcher.InvokeAsync(async () =>
+    (await managementRenderer.RenderComponentAsync<AccountManagementPanel>(ParameterView.FromDictionary(new Dictionary<string,object?>
+    { ["Role"]=role,["Accounts"]=managedAccounts,["Dealers"]=managementDealers,["Customers"]=managementCustomers,["CurrentAccountId"]=managerId,["InitialAccountId"]=selected }))).ToHtmlString());
+html=await RenderAccountManagement(AccountRole.Admin,null);
+Check(html.Contains("User management")&&html.Contains("Search users")&&html.Contains("All roles")&&html.Contains("All statuses")&&html.Contains("Inactive")&&html.Contains("Password change pending"),"admin account list renders search, role, status and pending indicators");
+Check(html.Contains("Fixture dealer")&&html.Contains("Fixture customer")&&html.Contains("(you)"),"organizations and current administrator identified");
+html=await RenderAccountManagement(AccountRole.Admin,managementHandler.SellerId);
+Check(html.Contains("Manage Fixture seller")&&html.Contains("Save changes")&&html.Contains("Reset password")&&html.Contains("Deactivate account")&&html.Contains("Fixture tank"),"active account editor includes identity, reset, deactivate and assigned units");
+Check(html.Contains("autocomplete=\"new-password\"")&& !html.Contains("Temporary!123"),"password input never renders previously entered secret");
+html=await RenderAccountManagement(AccountRole.Admin,managementHandler.CustomerAccountId);
+Check(html.Contains("Reactivate account")&&!html.Contains("Deactivate account")&&html.Contains("Fixture tank"),"inactive user retains unit preview with reactivation action");
+html=await RenderAccountManagement(AccountRole.Admin,managerId);
+Check(!html.Contains("Deactivate account")&&html.Contains("This account cannot be deactivated here"),"self-deactivation not offered in admin editor");
+managementHandler.Requests.Clear();
+html=await RenderAccountManagement(AccountRole.Admin,Guid.NewGuid());
+Check(!html.Contains("Manage selected user")&&managementHandler.Requests.Count==0,"unknown account cannot trigger assigned unit request");
+html=await RenderAccountManagement(AccountRole.Customer,managementHandler.SellerId);
+Check(html.Contains("Not authorized")&&managementHandler.Requests.Count==0,"customer account management component makes no API requests");
+Check(AccountManagementUi.Filter(managedAccounts,"fixture dealer","Salesperson","active",managementDealers,managementCustomers).Single().Id==managementHandler.SellerId&&
+    AccountManagementUi.Filter(managedAccounts,"","","inactive",managementDealers,managementCustomers).Single().Id==managementHandler.CustomerAccountId,"search combines organization, role and activity filters");
+Check(AccountManagementUi.ValidIdentity("  Valid user  ","valid@example.invalid")&&!AccountManagementUi.ValidIdentity(" ","bad")&&
+    AccountManagementUi.ValidPassword("Temporary!123")&&!AccountManagementUi.ValidPassword(new string('æ',40)),"account editor validates identity and bcrypt byte limit");
+Check(!AccountManagementUi.CanManage(new AccountDto{CanManage=true,Version=0}),"missing account version disables account mutations");
+managementHandler.IncludeInactive = true;
+var dealerLifecycleAccounts=await managementApi.GetAccountsAsync(asDealer:true);
+var inactiveSeller=dealerLifecycleAccounts.Single(a=>a.Id==managementHandler.InactiveSellerId);
+var peer=dealerLifecycleAccounts.Single(a=>a.Id==managementHandler.DealerAccountId);
+Check(!inactiveSeller.IsActive&&inactiveSeller.CanManage&&inactiveSeller.Version==2&&inactiveSeller.DealerName=="Fixture dealer"&&!peer.CanManage,"dealer account lifecycle response includes organization, inactive seller and read-only peer");
+Task<string> RenderDealerAccounts(Guid? selected) => managementRenderer.Dispatcher.InvokeAsync(async () =>
+    (await managementRenderer.RenderComponentAsync<AccountManagementPanel>(ParameterView.FromDictionary(new Dictionary<string,object?>
+    { ["Role"]=AccountRole.Dealer,["Accounts"]=dealerLifecycleAccounts,["Customers"]=managementCustomers,["CurrentAccountId"]=peer.Id,["InitialAccountId"]=selected }))).ToHtmlString());
+html=await RenderDealerAccounts(inactiveSeller.Id);
+Check(html.Contains("Manage Inactive seller")&&html.Contains("Reactivate account")&&html.Contains("Read only")&&html.Contains("Fixture dealer")&&html.Contains("Fixture tank")&&
+    managementHandler.LastPath==$"/api/dealer/accounts/{inactiveSeller.Id}/assigned-units","dealer manages inactive seller with own scoped preview and organization name");
+managementHandler.Requests.Clear();
+html=await RenderDealerAccounts(peer.Id);
+Check(!html.Contains("Manage selected user")&&managementHandler.Requests.Count==0,"dealer peer cannot open management editor");
+await managementApi.UpdateAccountAsync(inactiveSeller.Id,new(){Name="Updated",Email="new@example.invalid",ExpectedVersion=2},asDealer:true);
+Check(managementHandler.LastPath==$"/api/dealer/accounts/{inactiveSeller.Id}"&&managementHandler.LastMethod==HttpMethod.Put,"dealer identity edit uses dealer endpoint");
+await managementApi.SetAccountStatusAsync(inactiveSeller.Id,new(){IsActive=true,ExpectedVersion=2},asDealer:true);
+Check(managementHandler.LastPath==$"/api/dealer/accounts/{inactiveSeller.Id}/status"&&JsonDocument.Parse(managementHandler.LastBody!).RootElement.GetProperty("expectedVersion").GetInt64()==2,"dealer status update uses scoped versioned endpoint");
+await managementApi.ResetAccountPasswordAsync(inactiveSeller.Id,new(){TempPassword="Temporary!123",ExpectedVersion=2},asDealer:true);
+Check(managementHandler.LastPath==$"/api/dealer/accounts/{inactiveSeller.Id}/password-reset","dealer password reset uses dealer endpoint");
+var busyEvents=new List<bool>(); DealerRosterSnapshot? sharedRoster=null;
+html=await managementRenderer.Dispatcher.InvokeAsync(async()=>
+    (await managementRenderer.RenderComponentAsync<UnitManagementPanel>(ParameterView.FromDictionary(new Dictionary<string,object?>{
+        ["Role"]=AccountRole.Dealer,["InitialUnitId"]=managementHandler.UnitId,
+        ["BusyChanged"]=EventCallback.Factory.Create<bool>(new object(),(bool value)=>busyEvents.Add(value)),
+        ["RosterChanged"]=EventCallback.Factory.Create<DealerRosterSnapshot>(new object(),(DealerRosterSnapshot roster)=>sharedRoster=roster)
+    }))).ToHtmlString());
+string SelectMarkup(string markup,string id)=>Regex.Match(markup,$"<select[^>]*id=\"{id}\"[^>]*>.*?</select>",RegexOptions.Singleline).Value;
+var sellerSelect=SelectMarkup(html,"manage-seller"); var customerSelect=SelectMarkup(html,"manage-customer");
+Check(html.Contains("Inactive seller")&&html.Contains("Inactive")&&!sellerSelect.Contains(managementHandler.InactiveSellerId.ToString())&&sellerSelect.Contains(managementHandler.SellerId.ToString()),"inactive seller visible in roster/filter but excluded from fresh responsibility choices");
+Check(!customerSelect.Contains(managementHandler.InactiveCustomerId.ToString())&&customerSelect.Contains(managementHandler.CustomerAccountId.ToString()),"inactive customer not shown in assignment choices");
+Check(sharedRoster?.Accounts.Any(a=>a.Id==inactiveSeller.Id)==true&&busyEvents.SequenceEqual(new[]{true,false}),"unit panel shares refreshed roster and reports busy state to parent");
+managementHandler.CurrentSellerInactive=true;
+html=await RenderManagement(AccountRole.Dealer,managementHandler.UnitId);
+sellerSelect=SelectMarkup(html,"manage-seller");
+Check(Regex.IsMatch(sellerSelect,$"<option[^>]*value=\"{managementHandler.InactiveSellerId}\"[^>]*disabled[^>]*>")&&sellerSelect.Contains("inactive")&&sellerSelect.Contains(managementHandler.SellerId.ToString()),"existing inactive responsible salesperson remains visible as disabled current option with active replacement");
 Check(OwnershipUi.OwnershipLabel("InInventory")=="In Inventory" && OwnershipUi.OwnershipLabel("ReviewRequired")=="Needs review", "admin unit selector shows readable and distinct ownership status");
 string Token(string role, bool pending) => new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(claims:new[]{new Claim(ClaimTypes.Role,role),new Claim("passwordResetRequired",pending?"true":"false")}));
 Check(OwnershipUi.Role(Token("Salesperson",true)) == "Salesperson" && OwnershipUi.StartPage(Token("Salesperson",true)) == "/change-password", "pending salesperson login always routes to password change");
@@ -163,23 +241,35 @@ class TestNavigationManager : NavigationManager
 }
 class ManagementMock : HttpMessageHandler
 {
-    public Guid UnitId=Guid.NewGuid(), SellerId=Guid.NewGuid(), DealerId=Guid.NewGuid(), CustomerId=Guid.NewGuid(), CustomerAccountId=Guid.NewGuid();
+    public Guid UnitId=Guid.NewGuid(), SellerId=Guid.NewGuid(), DealerId=Guid.NewGuid(), CustomerId=Guid.NewGuid(), CustomerAccountId=Guid.NewGuid(), AdminId=Guid.NewGuid();
+    public Guid InactiveSellerId=Guid.NewGuid(), InactiveCustomerId=Guid.NewGuid(), DealerAccountId=Guid.NewGuid();
+    public bool IncludeInactive, CurrentSellerInactive;
     public string? LastPath, LastBody;
     public HttpMethod? LastMethod;
     public List<string> Requests = [];
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
     {
         LastPath=req.RequestUri!.AbsolutePath; LastMethod=req.Method; LastBody=req.Content is null?null:await req.Content.ReadAsStringAsync(ct); Requests.Add(LastPath);
-        var unit = new UnitDto { Id=UnitId, MacAddress="001122334455", UnitName="Fixture tank", DealerId=DealerId, DealerName="Fixture dealer", CustomerId=CustomerId, CustomerName="Fixture customer", SalespersonAccountId=SellerId, SalespersonName="Fixture seller", OwnershipStatus="CustomerAssigned" };
+        var unit = new UnitDto { Id=UnitId, MacAddress="001122334455", UnitName="Fixture tank", DealerId=DealerId, DealerName="Fixture dealer", CustomerId=CustomerId, CustomerName="Fixture customer", SalespersonAccountId=CurrentSellerInactive?InactiveSellerId:SellerId, SalespersonName=CurrentSellerInactive?"Inactive seller":"Fixture seller", OwnershipStatus="CustomerAssigned" };
+        var sellerRoster=new List<SalespersonDto>{new(){Id=SellerId,Name="Fixture seller",Email="seller@example.invalid",AssignedUnitCount=1,PasswordResetRequired=true,IsActive=true,Version=1}};
+        var dealerAccounts=new List<AccountDto>{new(){Id=CustomerAccountId,Role=AccountRole.Customer,CustomerId=CustomerId,Name="Customer account",Version=1,CanManage=true,CanDeactivate=true},new(){Id=SellerId,Role=AccountRole.Salesperson,Name="Fixture seller",DealerName="Fixture dealer",Version=1,CanManage=true,CanDeactivate=true}};
+        if(IncludeInactive)
+        {
+            sellerRoster.Add(new(){Id=InactiveSellerId,Name="Inactive seller",Email="inactive@example.invalid",IsActive=false,Version=2});
+            dealerAccounts.AddRange(new[]{new AccountDto{Id=InactiveSellerId,Name="Inactive seller",Email="inactive@example.invalid",Role=AccountRole.Salesperson,IsActive=false,Version=2,CanManage=true,CanDeactivate=true,DealerName="Fixture dealer"},new AccountDto{Id=InactiveCustomerId,Name="Inactive customer",Role=AccountRole.Customer,CustomerId=CustomerId,IsActive=false,Version=2,CanManage=true,CanDeactivate=true},new AccountDto{Id=DealerAccountId,Name="Dealer account",Role=AccountRole.Dealer,DealerName="Fixture dealer",Version=1,CanManage=false}});
+        }
         object? body = null;
         var status = HttpStatusCode.OK;
         if (req.Method == HttpMethod.Get)
             body = LastPath switch
             {
                 "/api/units" => new[]{unit},
-                "/api/dealer/salespersons" => new[]{new SalespersonDto{Id=SellerId,Name="Fixture seller",Email="seller@example.invalid",AssignedUnitCount=1,PasswordResetRequired=true}},
+                "/api/dealer/salespersons" => sellerRoster,
                 "/api/dealer/customers" => new[]{new CustomerDto{Id=CustomerId,Name="Fixture customer",DealerId=DealerId}},
-                "/api/dealer/accounts" => new[]{new AccountDto{Id=CustomerAccountId,Role=AccountRole.Customer,CustomerId=CustomerId,Name="Customer account"},new AccountDto{Id=SellerId,Role=AccountRole.Salesperson,Name="Fixture seller"}},
+                "/api/dealer/accounts" => dealerAccounts,
+                "/api/admin/accounts" => new[]{new AccountDto{Id=AdminId,Role=AccountRole.Admin,Name="Fixture admin",Email="admin@example.invalid",Version=1,CanManage=true,CanDeactivate=false},new AccountDto{Id=SellerId,Role=AccountRole.Salesperson,DealerId=DealerId,Name="Fixture seller",Email="seller@example.invalid",Version=3,CanManage=true,CanDeactivate=true},new AccountDto{Id=CustomerAccountId,Role=AccountRole.Customer,CustomerId=CustomerId,Name="Customer account",Email="customer@example.invalid",IsActive=false,PasswordResetRequired=true,Version=4,CanManage=true,CanDeactivate=true}},
+                _ when LastPath.StartsWith("/api/admin/accounts/")&&LastPath.EndsWith("/assigned-units") => new[]{unit},
+                _ when LastPath.StartsWith("/api/dealer/accounts/")&&LastPath.EndsWith("/assigned-units") => new[]{unit},
                 "/api/salesperson/customer-accounts" => new[]{new CustomerAccountOption{Id=CustomerAccountId,CustomerId=CustomerId,CustomerName="Fixture customer",Name="Customer account"}},
                 _ => throw new Exception("Unexpected GET "+LastPath)
             };

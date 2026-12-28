@@ -19,7 +19,7 @@ else if (!authorized)
 else
 {
     <div class="d-flex justify-content-end mb-3">
-        <button class="btn btn-outline-secondary btn-sm" @onclick="RefreshAsync" disabled="@busy">Refresh</button>
+        <button class="btn btn-outline-secondary btn-sm" @onclick="RefreshAsync" disabled="@IsBusy">Refresh</button>
     </div>
     @if (!string.IsNullOrEmpty(message))
     {
@@ -32,8 +32,8 @@ else
                 <div class="card-header">Create dealer organization</div>
                 <div class="card-body">
                     <label class="form-label" for="dealer-name">Dealer name</label>
-                    <input id="dealer-name" class="form-control mb-2" @bind="dealerName" disabled="@busy" />
-                    <button class="btn btn-primary" @onclick="CreateDealerAsync" disabled="@(busy || string.IsNullOrWhiteSpace(dealerName))">Create dealer</button>
+                    <input id="dealer-name" class="form-control mb-2" @bind="dealerName" disabled="@IsBusy" />
+                    <button class="btn btn-primary" @onclick="CreateDealerAsync" disabled="@(IsBusy || string.IsNullOrWhiteSpace(dealerName))">Create dealer</button>
                 </div>
             </div>
         </div>
@@ -42,13 +42,13 @@ else
                 <div class="card-header">Create customer organization</div>
                 <div class="card-body">
                     <label class="form-label" for="new-customer-dealer">Dealer</label>
-                    <select id="new-customer-dealer" class="form-select mb-2" @bind="customerDealerId" disabled="@busy">
+                    <select id="new-customer-dealer" class="form-select mb-2" @bind="customerDealerId" disabled="@IsBusy">
                         <option value="">-- choose dealer --</option>
                         @foreach (var dealer in dealers) { <option value="@dealer.Id">@dealer.Name</option> }
                     </select>
                     <label class="form-label" for="new-customer-name">Customer name</label>
-                    <input id="new-customer-name" class="form-control mb-2" @bind="customerName" disabled="@busy" />
-                    <button class="btn btn-primary" @onclick="CreateCustomerAsync" disabled="@(busy || !customerDealerId.HasValue || string.IsNullOrWhiteSpace(customerName))">Create customer</button>
+                    <input id="new-customer-name" class="form-control mb-2" @bind="customerName" disabled="@IsBusy" />
+                    <button class="btn btn-primary" @onclick="CreateCustomerAsync" disabled="@(IsBusy || !customerDealerId.HasValue || string.IsNullOrWhiteSpace(customerName))">Create customer</button>
                 </div>
             </div>
         </div>
@@ -56,7 +56,7 @@ else
             <div class="card h-100">
                 <div class="card-header">Create account</div>
                 <div class="card-body">
-                    <fieldset disabled="@busy">
+                    <fieldset disabled="@IsBusy">
                         <label class="form-label" for="account-role">Role</label>
                         <select id="account-role" class="form-select mb-2" @bind="account.Role" @bind:after="RoleChanged">
                             <option value="@AccountRole.Admin">Admin</option>
@@ -85,18 +85,22 @@ else
                         <input id="account-email" class="form-control mb-2" type="email" @bind="account.Email" />
                         <label class="form-label" for="account-password">Temporary password</label>
                         <input id="account-password" class="form-control mb-2" type="password" autocomplete="new-password" @bind="account.TempPassword" />
-                        <button class="btn btn-primary" @onclick="CreateAccountAsync" disabled="@(busy || !CanCreateAccount)">Create account</button>
+                        <button class="btn btn-primary" @onclick="CreateAccountAsync" disabled="@(IsBusy || !CanCreateAccount)">Create account</button>
                     </fieldset>
                 </div>
             </div>
         </div>
     </div>
 
+    <AccountManagementPanel Role="AccountRole.Admin" Accounts="accounts" Dealers="dealers" Customers="customers"
+        CurrentAccountId="currentAccountId" ExternalBusy="busy" BusyChanged="SetAccountBusy"
+        ReloadRequested="ReloadAsync" SessionExpired="EndSessionAsync" />
+
     <div class="card mb-3">
         <div class="card-header">Unit allocation</div>
         <div class="card-body">
             <label class="form-label" for="admin-unit">Unit</label>
-            <select id="admin-unit" class="form-select mb-3" @bind="selectedId" @bind:after="UnitChanged" disabled="@busy">
+            <select id="admin-unit" class="form-select mb-3" @bind="selectedId" @bind:after="UnitChanged" disabled="@IsBusy">
                 <option value="">-- choose unit --</option>
                 @foreach (var item in units) { <option value="@item.Id">@OwnershipUi.UnitLabel(item) — @OwnershipUi.OwnershipLabel(item.OwnershipStatus)</option> }
             </select>
@@ -109,7 +113,7 @@ else
                     <div class="small text-body-secondary">Created: @unit.CreatedAt.ToLocalTime()</div>
                     <a href="@($"/unit/{unit.Id}")">View unit data</a>
                 </div>
-                <fieldset disabled="@busy">
+                <fieldset disabled="@IsBusy">
                     <div class="row g-3 align-items-end">
                         <div class="col-md-5">
                             <label class="form-label" for="admin-target">Allocate to account</label>
@@ -140,8 +144,8 @@ else
             <div class="card-body">
                 <p class="mb-2"><strong>@OwnershipUi.UnitLabel(chosen)</strong></p>
                 <div class="d-flex flex-wrap gap-2">
-                    <button class="btn btn-outline-secondary" @onclick="ReturnAsync" disabled="@(busy || chosen.OwnershipStatus == "InInventory" || chosen.AccountId == null)">Return to Inventory</button>
-                    <button class="btn btn-danger" @onclick="DeleteAsync" disabled="@busy">Delete unit permanently</button>
+                    <button class="btn btn-outline-secondary" @onclick="ReturnAsync" disabled="@(IsBusy || chosen.OwnershipStatus == "InInventory" || chosen.AccountId == null)">Return to Inventory</button>
+                    <button class="btn btn-danger" @onclick="DeleteAsync" disabled="@IsBusy">Delete unit permanently</button>
                 </div>
                 <p class="form-text mb-0">Returning a unit preserves its measurements. Deleting a unit permanently deletes its measurements.</p>
                 @if (chosen.AccountId == null && chosen.OwnershipStatus != "InInventory")
@@ -154,13 +158,14 @@ else
 }
 
 @code {
-    private bool loading = true, authorized, busy, failed;
+    private bool loading = true, authorized, busy, accountBusy, failed;
+    private bool IsBusy => busy || accountBusy;
     private List<DealerDto> dealers = [];
     private List<CustomerDto> customers = [];
     private List<AccountDto> accounts = [];
     private List<UnitDto> units = [];
     private string dealerName = "", customerName = "", unitName = "", unitLocation = "";
-    private Guid? customerDealerId, selectedId, targetId;
+    private Guid? customerDealerId, selectedId, targetId, currentAccountId;
     private CreateAccountDto account = new() { Role = AccountRole.Dealer };
     private string? message;
     private UnitDto? Selected => units.FirstOrDefault(u => u.Id == selectedId);
@@ -180,6 +185,7 @@ else
         if (OwnershipUi.RequiresPasswordChange(token)) { Nav.NavigateTo("/change-password", forceLoad:true); return; }
         var state = await AuthStateProvider.GetAuthenticationStateAsync();
         if (!state.User.IsInRole("Admin")) { Nav.NavigateTo("/dashboard", forceLoad:true); return; }
+        if (Guid.TryParse(state.User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value ?? state.User.FindFirst("sub")?.Value, out var id)) currentAccountId = id;
         Api.SetToken(token); authorized = true;
         await RefreshAsync(); loading = false;
         StateHasChanged();
@@ -197,11 +203,20 @@ else
 
     private async Task RefreshAsync()
     {
-        if (busy) return;
+        if (IsBusy) return;
         busy = true;
         try { await ReloadAsync(); }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Unauthorized) { await EndSessionAsync(); }
         catch (Exception ex) { units.Clear(); accounts.Clear(); selectedId = null; failed = true; message = OwnershipUi.ErrorMessage(ex); }
         finally { busy = false; }
+    }
+
+    private void SetAccountBusy(bool value) => accountBusy = value;
+
+    private async Task EndSessionAsync()
+    {
+        await AuthService.LogoutAsync();
+        Nav.NavigateTo("/login", forceLoad: true);
     }
 
     private void RoleChanged() { account.DealerId = null; account.CustomerId = null; }
@@ -217,9 +232,10 @@ else
 
     private async Task MutateAsync(Func<Task> action, string success)
     {
-        if (busy) return;
+        if (IsBusy) return;
         busy = true;
         try { await action(); failed = false; message = success; await ReloadAsync(); }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Unauthorized) { await EndSessionAsync(); }
         catch (Exception ex) { failed = true; message = OwnershipUi.ErrorMessage(ex); }
         finally { busy = false; }
     }
@@ -244,7 +260,7 @@ else
 
     private async Task AssignAsync()
     {
-        if (busy || Selected is not { } unit || targetId is not Guid target) return;
+        if (IsBusy || Selected is not { } unit || targetId is not Guid target) return;
         var destination = Targets.FirstOrDefault(a => a.Id == target);
         if (destination is null) return;
         if (destination.Role == AccountRole.Dealer && unit.DealerId.HasValue &&
@@ -263,14 +279,14 @@ else
 
     private async Task ReturnAsync()
     {
-        if (busy || Selected is not { AccountId: Guid accountId } unit || unit.OwnershipStatus == "InInventory") return;
+        if (IsBusy || Selected is not { AccountId: Guid accountId } unit || unit.OwnershipStatus == "InInventory") return;
         if (await JS.InvokeAsync<bool>("confirm", $"Return {OwnershipUi.UnitLabel(unit)} to Nimatic inventory? Dealer, customer and salesperson access will be removed. Measurements are preserved."))
             await MutateAsync(() => Api.RemoveUnitFromAccountAsync(accountId,unit.Id), "Unit returned to inventory.");
     }
 
     private async Task DeleteAsync()
     {
-        if (busy || Selected is not { } unit) return;
+        if (IsBusy || Selected is not { } unit) return;
         if (await JS.InvokeAsync<bool>("confirm", $"Permanently delete {OwnershipUi.UnitLabel(unit)} and ALL its measurements?"))
             await MutateAsync(async () => { await Api.DeleteUnitAsync(unit.Id); selectedId = null; }, "Unit deleted.");
     }

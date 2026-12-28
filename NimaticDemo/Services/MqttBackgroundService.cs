@@ -171,8 +171,8 @@ public class MqttBackgroundService : BackgroundService
             _logger.LogInformation("New unit auto-created and linked to admin. MAC: {Mac}", mac);
 
         var recipientAccounts = await UnitAccess.MeasurementRecipients(db, unit.Id)
-            .Select(a => new { a.Id, a.Role }).ToListAsync(cancellationToken);
-        var groups = recipientAccounts.Select(a => MeasurementHub.AccountGroup(a.Id, a.Role)).ToList();
+            .Select(a => new { a.Id, a.Role, a.TokenVersion }).ToListAsync(cancellationToken);
+        var groups = recipientAccounts.Select(a => MeasurementHub.AccountGroup(a.Id, a.Role, a.TokenVersion)).ToList();
         if (groups.Count > 0)
             await _hubContext.Clients.Groups(groups).SendAsync("MeasurementUpdated", unit.Id, cancellationToken);
 

@@ -124,6 +124,7 @@ app.UseCors("DevCors");
 
 // Authentication must run before Authorization
 app.UseAuthentication();
+app.UseMiddleware<AccountSessionMiddleware>();
 app.UseAuthorization();
 
 app.MapControllers();

@@ -59,6 +59,7 @@ else
                                         {
                                             <tr @key="seller.Id">
                                                 <td><div class="fw-semibold">@seller.Name</div><div class="small text-body-secondary text-break">@seller.Email</div>
+                                                    @if (!seller.IsActive) { <span class="badge bg-secondary">Inactive</span> }
                                                     @if (seller.PasswordResetRequired) { <span class="badge bg-secondary">Password change pending</span> }
                                                 </td>
                                                 <td>@seller.AssignedUnitCount</td>
@@ -82,7 +83,7 @@ else
                 {
                     <select class="form-select form-select-sm w-auto" aria-label="Filter by salesperson" @bind="sellerFilter" @bind:after="FilterChanged" disabled="@Busy">
                         <option value="">All units</option><option value="unassigned">No salesperson</option>
-                        @foreach (var seller in salespersons) { <option value="@seller.Id">@seller.Name</option> }
+                        @foreach (var seller in salespersons) { <option value="@seller.Id">@(seller.IsActive ? seller.Name : seller.Name + " (inactive)")</option> }
                     </select>
                 }
             </div>
@@ -145,10 +146,12 @@ else
                                     <label class="form-label" for="manage-seller">Responsible salesperson</label>
                                     <select id="manage-seller" class="form-select mb-2" @bind="sellerTarget">
                                         <option value="">Unassigned</option>
-                                        @foreach (var seller in salespersons) { <option value="@seller.Id">@seller.Name</option> }
+                                        @if (salespersons.FirstOrDefault(s => !s.IsActive && s.Id == unit.SalespersonAccountId) is { } inactiveSeller)
+                                        { <option value="@inactiveSeller.Id" disabled>@inactiveSeller.Name (inactive — current)</option> }
+                                        @foreach (var seller in salespersons.Where(s => s.IsActive)) { <option value="@seller.Id">@seller.Name</option> }
                                     </select>
                                     <p class="form-text">Removing or replacing a salesperson does not change the customer or measurements.</p>
-                                    <button class="btn btn-primary" disabled="@(sellerTarget == unit.SalespersonAccountId && unit.OwnershipStatus != "ReviewRequired")" @onclick="SaveResponsibilityAsync">Save responsibility</button>
+                                    <button class="btn btn-primary" disabled="@(!CanSaveResponsibility(unit))" @onclick="SaveResponsibilityAsync">Save responsibility</button>
                                 </div>
                             }
                         </div>
@@ -163,14 +166,18 @@ else
     [Parameter, EditorRequired] public AccountRole Role { get; set; }
     [Parameter] public int RefreshVersion { get; set; }
     [Parameter] public Guid? InitialUnitId { get; set; }
+    [Parameter] public bool ExternalBusy { get; set; }
+    [Parameter] public EventCallback<bool> BusyChanged { get; set; }
+    [Parameter] public EventCallback<DealerRosterSnapshot> RosterChanged { get; set; }
+    [Parameter] public EventCallback SessionExpired { get; set; }
     private bool IsDealer => Role == AccountRole.Dealer;
     private List<UnitDto> units = [];
     private List<SalespersonDto> salespersons = [];
     private List<CustomerAccountOption> destinations = [];
     private CreateSalespersonDto createSeller = new();
     private bool loading, loaded, saving, failed;
-    private bool pendingRefresh;
-    private bool Busy => loading || saving;
+    private bool pendingRefresh, lastNotifiedBusy;
+    private bool Busy => loading || saving || ExternalBusy;
     private string? message;
     private int? lastVersion;
     private string sellerFilter = "";
@@ -182,19 +189,30 @@ else
 
     protected override async Task OnParametersSetAsync()
     {
-        if (lastVersion == RefreshVersion) return;
-        if (lastVersion is null) selectedId = InitialUnitId;
-        lastVersion = RefreshVersion;
-        if (Busy) { pendingRefresh = true; return; }
-        await RefreshAsync();
+        if (lastVersion != RefreshVersion)
+        {
+            if (lastVersion is null) selectedId = InitialUnitId;
+            lastVersion = RefreshVersion;
+            pendingRefresh = true;
+        }
+        if (!Busy && pendingRefresh) await RefreshAsync();
     }
 
     private async Task RefreshAsync()
     {
         if (Busy || Role is not (AccountRole.Dealer or AccountRole.Salesperson)) return;
         message = null;
+        pendingRefresh = false;
         await ReloadAsync();
-        if (pendingRefresh) { pendingRefresh = false; await ReloadAsync(); }
+        if (pendingRefresh && !Busy) { pendingRefresh = false; await ReloadAsync(); }
+    }
+
+    private async Task NotifyBusyAsync()
+    {
+        var value = loading || saving;
+        if (lastNotifiedBusy == value) return;
+        lastNotifiedBusy = value;
+        await BusyChanged.InvokeAsync(value);
     }
 
     private async Task ReloadAsync()
@@ -202,16 +220,18 @@ else
         loading = true;
         try
         {
+            await NotifyBusyAsync();
             units = (await Api.GetUnitsAsync()).OrderBy(OwnershipUi.UnitLabel).ToList();
             if (IsDealer)
             {
                 salespersons = await Api.GetSalespersonsAsync();
                 var customers = await Api.GetCustomersAsync(asDealer:true);
                 var accounts = await Api.GetAccountsAsync(asDealer:true);
-                destinations = (from account in accounts where account.Role == AccountRole.Customer
+                destinations = (from account in accounts where account.IsActive && account.Role == AccountRole.Customer
                     join customer in customers on account.CustomerId equals (Guid?)customer.Id
                     orderby customer.Name, account.Name
                     select new CustomerAccountOption { Id=account.Id, Name=account.Name, CustomerId=customer.Id, CustomerName=customer.Name }).ToList();
+                await RosterChanged.InvokeAsync(new DealerRosterSnapshot(accounts, customers));
             }
             else
             {
@@ -226,8 +246,10 @@ else
         {
             loaded = false; units.Clear(); salespersons.Clear(); destinations.Clear(); selectedId = null;
             failed = true; message = OwnershipUi.ErrorMessage(ex);
+            if (ex is HttpRequestException { StatusCode: System.Net.HttpStatusCode.Unauthorized } && SessionExpired.HasDelegate)
+                await SessionExpired.InvokeAsync();
         }
-        finally { loading = false; }
+        finally { loading = false; await NotifyBusyAsync(); }
     }
 
     private void FilterBySeller(Guid id) { sellerFilter = id.ToString(); FilterChanged(); }
@@ -247,6 +269,7 @@ else
         saving = true; message = null;
         try
         {
+            await NotifyBusyAsync();
             await action();
             failed = false; message = success;
             await ReloadAsync();
@@ -254,14 +277,17 @@ else
         catch (Exception ex)
         {
             failed = true; message = OwnershipUi.ErrorMessage(ex);
-            if (ex is HttpRequestException http && http.StatusCode is System.Net.HttpStatusCode.NotFound or
+            if (ex is HttpRequestException { StatusCode: System.Net.HttpStatusCode.Unauthorized } && SessionExpired.HasDelegate)
+                await SessionExpired.InvokeAsync();
+            else if (ex is HttpRequestException http && http.StatusCode is System.Net.HttpStatusCode.NotFound or
                 System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.Conflict)
                 await ReloadAsync();
         }
         finally
         {
             saving = false;
-            if (pendingRefresh) { pendingRefresh = false; await ReloadAsync(); }
+            await NotifyBusyAsync();
+            if (pendingRefresh && !Busy) { pendingRefresh = false; await ReloadAsync(); }
         }
     }
 
@@ -281,7 +307,10 @@ else
             if (IsDealer) await Api.AssignUnitAsync(dto, asDealer:true); else await Api.AssignUnitAsSalespersonAsync(dto);
         }, "Customer assignment saved.");
 
-    private Task SaveResponsibilityAsync() => !IsDealer || Selected is not { } unit ||
-        (sellerTarget.HasValue && !salespersons.Any(s => s.Id == sellerTarget)) ? Task.CompletedTask : RunMutation(
+    private bool CanSaveResponsibility(UnitDto unit) =>
+        (!sellerTarget.HasValue || salespersons.Any(s => s.Id == sellerTarget && s.IsActive)) &&
+        (sellerTarget != unit.SalespersonAccountId || unit.OwnershipStatus == "ReviewRequired");
+
+    private Task SaveResponsibilityAsync() => !IsDealer || Selected is not { } unit || !CanSaveResponsibility(unit) ? Task.CompletedTask : RunMutation(
         () => Api.SetUnitSalespersonAsync(unit.Id, sellerTarget), "Salesperson responsibility saved.");
 }

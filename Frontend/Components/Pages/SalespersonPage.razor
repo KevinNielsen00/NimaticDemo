@@ -13,7 +13,7 @@
 }
 else if (authorized)
 {
-    <UnitManagementPanel Role="AccountRole.Salesperson" InitialUnitId="UnitId" />
+    <UnitManagementPanel Role="AccountRole.Salesperson" InitialUnitId="UnitId" SessionExpired="EndSessionAsync" />
 }
 else
 {
@@ -34,5 +34,11 @@ else
         Api.SetToken(token);
         authorized = true; loading = false;
         StateHasChanged();
+    }
+
+    private async Task EndSessionAsync()
+    {
+        await AuthService.LogoutAsync();
+        Nav.NavigateTo("/login", forceLoad:true);
     }
 }

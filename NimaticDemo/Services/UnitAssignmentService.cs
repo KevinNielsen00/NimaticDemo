@@ -29,7 +29,7 @@ public static class UnitAssignmentService
         var unit = matches[0];
 
         var target = await db.Accounts.AsNoTracking().SingleOrDefaultAsync(a => a.Id == dto.AccountId);
-        if (target is null)
+        if (target is null || !target.IsActive)
             return new(404, "Target account not found.");
 
         Guid dealerId;
@@ -79,7 +79,8 @@ public static class UnitAssignmentService
         var updated = await UnitAccess.Scope(db, actor)
             .Where(u => u.Id == unit.Id && u.DealerId == unit.DealerId &&
                 u.CustomerId == unit.CustomerId && u.AccountId == unit.AccountId &&
-                u.SalespersonAccountId == unit.SalespersonAccountId)
+                u.SalespersonAccountId == unit.SalespersonAccountId &&
+                db.Accounts.Any(a => a.Id == target.Id && a.IsActive && a.TokenVersion == target.TokenVersion))
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(u => u.DealerId, (Guid?)dealerId)
                 .SetProperty(u => u.CustomerId, customerId)

@@ -15,6 +15,8 @@ using Npgsql;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.IdentityModel.Tokens.Jwt;
+using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
@@ -72,7 +74,7 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJw
 });
 builder.Services.AddAuthorization();
 await using var app=builder.Build();
-app.UseAuthentication();app.UseAuthorization();app.MapControllers();app.MapHub<MeasurementHub>("/measurementHub",o=>o.CloseOnAuthenticationExpiration=true);
+app.UseRouting();app.UseAuthentication();app.UseMiddleware<AccountSessionMiddleware>();app.UseAuthorization();app.MapControllers();app.MapHub<MeasurementHub>("/measurementHub",o=>o.CloseOnAuthenticationExpiration=true);
 var idSuffix=Guid.NewGuid().ToString("N")[..8];
 Account NewAccount(string prefix,AccountRole role,Guid? dealer=null,Guid? customer=null)=>new(){Id=Guid.NewGuid(),Name="E2E "+prefix,Email=$"e2e-{prefix}-{idSuffix}@example.invalid",PasswordHash=BCrypt.Net.BCrypt.HashPassword(pass),Role=role,DealerId=dealer,CustomerId=customer};
 var dealer=new Dealer{Name="E2E dealer "+idSuffix};var customer=new Customer{Name="E2E customer "+idSuffix,DealerId=dealer.Id};
@@ -144,6 +146,13 @@ using var adminHttp=await Login(admin);using var dealerHttp=await Login(dealerAc
 int passed=0;
 void Check(bool ok,string name){if(!ok)throw new Exception("FAIL: "+name);Console.WriteLine("PASS: "+name);passed++;}
 Check(true,"real login for all four roles/fixtures");
+// Re-create a correctly signed pre-upgrade token without the version claim.
+var originalJwt = new JwtSecurityTokenHandler().ReadJwtToken(adminHttp.DefaultRequestHeaders.Authorization!.Parameter);
+var oldFormat = new JwtSecurityToken(fixtureIssuer, fixtureIssuer,
+    originalJwt.Claims.Where(c => c.Type != TokenService.TokenVersionClaim && c.Type != "exp" && c.Type != "iss" && c.Type != "aud"),
+    expires:DateTime.UtcNow.AddMinutes(10), signingCredentials:new SigningCredentials(new SymmetricSecurityKey(Encoding.UTF8.GetBytes(signingKey)),SecurityAlgorithms.HmacSha256));
+using var oldFormatClient = new HttpClient { BaseAddress = new Uri(apiUrl), DefaultRequestHeaders = { Authorization = new AuthenticationHeaderValue("Bearer",new JwtSecurityTokenHandler().WriteToken(oldFormat)) } };
+Check((await oldFormatClient.GetAsync("/api/settings")).StatusCode==HttpStatusCode.Unauthorized,"signed pre-version JWT rejected on settings endpoint");
 async Task<(HubConnection Connection, Channel<Guid> Events)> Listen(HttpClient client)
 {
     var connection=new HubConnectionBuilder().WithUrl(apiUrl+"/measurementHub",o=>o.AccessTokenProvider=()=>Task.FromResult(client.DefaultRequestHeaders.Authorization?.Parameter)).Build();
@@ -272,6 +281,95 @@ await Send("IOT/"+mac,Full(mac,77,5));
 Check(await Event()==unitId&&await ReadEvent(dealerLive.Events)==unitId&&await ReadEvent(customerLive.Events)==unitId,"remaining authorized accounts still receive measurements after revocation");
 await Task.Delay(350);
 Check(!sellerLive.Events.Reader.TryRead(out _)&&!outsiderLive.Events.Reader.TryRead(out _),"already-connected removed seller and outsider receive no new unit ID");
+
+// Test-only state transitions for role-matrix fixtures (including the protected
+// last administrator). Normal customer lifecycle changes use the real API below.
+async Task ChangeState(Guid accountId,bool active,bool? pending=null)
+{
+    using var scope=app.Services.CreateScope();
+    var db=scope.ServiceProvider.GetRequiredService<AppDbContext>();
+    var a=await db.Accounts.SingleAsync(a=>a.Id==accountId);
+    a.IsActive=active;
+    if(pending.HasValue) a.PasswordResetRequired=pending.Value;
+    a.TokenVersion++;
+    await db.SaveChangesAsync();
+}
+async Task<bool> NoLogin(Account a,string? password=null)
+{
+    using var response=await http.PostAsJsonAsync("/api/auth/login",new{email=a.Email,password=password??pass});
+    return response.StatusCode==HttpStatusCode.Unauthorized;
+}
+async Task<bool> HubDenied(HttpClient client)
+{
+    await using var revoked=new HubConnectionBuilder().WithUrl(apiUrl+"/measurementHub",o=>o.AccessTokenProvider=()=>Task.FromResult(client.DefaultRequestHeaders.Authorization?.Parameter)).Build();
+    try { await revoked.StartAsync(); }
+    catch(HttpRequestException ex) when(ex.StatusCode==HttpStatusCode.Unauthorized) { return true; }
+    return false;
+}
+Check((await dealerHttp.PutAsJsonAsync($"/api/dealer/accounts/{customerAccount.Id}/status",new{IsActive=false,ExpectedVersion=1})).StatusCode==HttpStatusCode.NoContent,"dealer deactivates customer through actual JWT management API");
+Check(await NoLogin(customerAccount),"inactive customer cannot log in with correct password");
+Check((await customerHttp.GetAsync(path+"/measurements")).StatusCode==HttpStatusCode.Unauthorized &&
+    (await customerHttp.GetAsync("/api/settings")).StatusCode==HttpStatusCode.Unauthorized &&
+    (await customerHttp.GetAsync("/api/notification-settings")).StatusCode==HttpStatusCode.Unauthorized,
+    "inactive existing JWT denied units, settings and notification settings");
+Check((await customerHttp.PutAsJsonAsync("/api/auth/change-password",new{CurrentPassword=pass,NewPassword="Rejected!123"})).StatusCode==HttpStatusCode.Unauthorized,"inactive token cannot change password");
+Check(await HubDenied(customerHttp),"revoked JWT cannot negotiate new SignalR connection");
+await Send("IOT/"+mac,Full(mac,76,6));
+Check(await Event()==unitId&&await ReadEvent(dealerLive.Events)==unitId,"ingestion and other authorized recipients continue after deactivation");
+await Task.Delay(350);
+Check(!customerLive.Events.Reader.TryRead(out _),"already connected inactive customer receives no measurement event");
+Check((await adminHttp.PutAsJsonAsync($"/api/admin/accounts/{customerAccount.Id}/status",new{IsActive=true,ExpectedVersion=2})).StatusCode==HttpStatusCode.NoContent,"admin reactivates customer through actual JWT management API");
+Check((await customerHttp.GetAsync(path+"/measurements")).StatusCode==HttpStatusCode.Unauthorized,"old JWT remains revoked after account reactivation");
+using var freshCustomer=await Login(customerAccount);
+Check((await freshCustomer.GetAsync(path+"/measurements")).IsSuccessStatusCode,"reactivated account can access preserved assigned unit after fresh login");
+var freshCustomerLive=await Listen(freshCustomer); await using var freshCustomerConnection=freshCustomerLive.Connection;
+await Task.Delay(350);
+await Send("IOT/"+mac,Full(mac,75,7));
+Check(await Event()==unitId&&await ReadEvent(dealerLive.Events)==unitId&&await ReadEvent(freshCustomerLive.Events)==unitId,"fresh version SignalR receives measurement after reactivation");
+await Task.Delay(350);
+Check(!customerLive.Events.Reader.TryRead(out _),"reactivation does not restore stale SignalR group access");
+var newCustomerPassword="Changed!"+Guid.NewGuid().ToString("N");
+Check((await freshCustomer.PutAsJsonAsync("/api/auth/change-password",new{CurrentPassword=pass,NewPassword=newCustomerPassword})).StatusCode==HttpStatusCode.NoContent,"ordinary password change succeeds");
+Check((await freshCustomer.GetAsync("/api/settings")).StatusCode==HttpStatusCode.Unauthorized&&await NoLogin(customerAccount),"password change revokes old JWT and old password");
+using var changedCustomer=await Login(customerAccount,newCustomerPassword);
+Check((await changedCustomer.GetAsync(path+"/measurements")).IsSuccessStatusCode,"new password and JWT retain device access");
+await Send("IOT/"+mac,Full(mac,74,8));
+Check(await Event()==unitId&&await ReadEvent(dealerLive.Events)==unitId,"other accounts keep live access after password change");
+await Task.Delay(350);
+Check(!freshCustomerLive.Events.Reader.TryRead(out _)&&!customerLive.Events.Reader.TryRead(out _),"password change revokes both old connected versions");
+
+using var secondCustomerOld=await Login(secondCustomerAccount);
+var customerEditEmail=$"updated-{idSuffix}@example.invalid";
+Check((await dealerHttp.PutAsJsonAsync($"/api/dealer/accounts/{secondCustomerAccount.Id}",new{Name="Updated second customer",Email=customerEditEmail,ExpectedVersion=1})).StatusCode==HttpStatusCode.NoContent,"dealer updates customer's name and email with actual JWT");
+Check(await NoLogin(secondCustomerAccount)&& (await secondCustomerOld.GetAsync("/api/settings")).StatusCode==HttpStatusCode.Unauthorized,"email update invalidates old login address and session");
+secondCustomerAccount.Email=customerEditEmail;
+using var updatedSecondCustomer=await Login(secondCustomerAccount);
+var resetPassword="Reset!"+Guid.NewGuid().ToString("N");
+Check((await dealerHttp.PutAsJsonAsync($"/api/dealer/accounts/{secondCustomerAccount.Id}/password-reset",new{TempPassword=resetPassword,ExpectedVersion=2})).StatusCode==HttpStatusCode.NoContent,"dealer resets customer password through actual JWT API");
+Check(await NoLogin(secondCustomerAccount)&& (await updatedSecondCustomer.GetAsync("/api/settings")).StatusCode==HttpStatusCode.Unauthorized,"administrator password reset revokes old password and JWT");
+using var resetPending=await Login(secondCustomerAccount,resetPassword,mustChange:true);
+Check((await resetPending.GetAsync("/api/units")).StatusCode==HttpStatusCode.Unauthorized&&await HubDenied(resetPending),"reset login remains restricted to password change");
+var completedReset="Changed!"+Guid.NewGuid().ToString("N");
+Check((await resetPending.PutAsJsonAsync("/api/auth/change-password",new{NewPassword=completedReset})).StatusCode==HttpStatusCode.NoContent,"customer completes administrator-initiated password reset");
+using var resetComplete=await Login(secondCustomerAccount,completedReset,mustChange:false);
+Check((await resetComplete.GetAsync("/api/settings")).IsSuccessStatusCode,"new session after reset restores customer access");
+
+foreach(var (a,session,password,protectedPath) in new[] {
+    (admin,adminHttp,pass,"/api/admin/accounts"), (dealerAccount,dealerHttp,pass,"/api/dealer/salespersons"),
+    (seller,sellerHttp,changedPassword,"/api/salesperson/customer-accounts"),
+    (customerAccount,changedCustomer,newCustomerPassword,"/api/units") })
+{
+    await ChangeState(a.Id,false);
+    Check(await NoLogin(a,password) && (await session.GetAsync(protectedPath)).StatusCode==HttpStatusCode.Unauthorized,$"inactive {a.Email.Split('-')[1]} cannot log in or access role API");
+    await ChangeState(a.Id,true,true);
+    using var pending=await Login(a,password,mustChange:true);
+    Check((await pending.GetAsync(protectedPath)).StatusCode==HttpStatusCode.Unauthorized &&
+        (await pending.GetAsync("/api/settings")).StatusCode==HttpStatusCode.Unauthorized && await HubDenied(pending),"temporary-password account restricted on role API, settings and SignalR");
+    var nextPassword="Changed!"+Guid.NewGuid().ToString("N");
+    Check((await pending.PutAsJsonAsync("/api/auth/change-password",new{NewPassword=nextPassword})).StatusCode==HttpStatusCode.NoContent,"temporary-password account can complete reset");
+    using var refreshed=await Login(a,nextPassword,mustChange:false);
+    Check((await refreshed.GetAsync(protectedPath)).IsSuccessStatusCode && (await pending.GetAsync(protectedPath)).StatusCode==HttpStatusCode.Unauthorized,"first login reset requires a new JWT");
+}
 Console.WriteLine($"End-to-end checks passed: {passed}");
 await hub.StopAsync();
 await app.StopAsync();

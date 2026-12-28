@@ -33,10 +33,10 @@ public static class OwnershipUi
 
     public static IEnumerable<AccountDto> AdminAssignmentTargets(UnitDto? unit, IEnumerable<AccountDto> accounts,
         IEnumerable<CustomerDto> customers) => unit == null ? [] : accounts.Where(a =>
-        (a.Role == AccountRole.Dealer && a.DealerId.HasValue && a.CustomerId == null) ||
+        a.IsActive && ((a.Role == AccountRole.Dealer && a.DealerId.HasValue && a.CustomerId == null) ||
         (a.Role == AccountRole.Customer && unit.DealerId.HasValue && a.CustomerId.HasValue &&
          (a.DealerId == null || a.DealerId == unit.DealerId) &&
-         customers.Any(c => c.Id == a.CustomerId && c.DealerId == unit.DealerId)));
+         customers.Any(c => c.Id == a.CustomerId && c.DealerId == unit.DealerId))));
 
     public static bool CanManageUnits(AccountRole role) => role is AccountRole.Admin or AccountRole.Dealer or AccountRole.Salesperson;
 

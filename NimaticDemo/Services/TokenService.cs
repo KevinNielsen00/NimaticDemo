@@ -1,5 +1,6 @@
 ﻿using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
+using System.Globalization;
 using System.Text;
 using Microsoft.IdentityModel.Tokens;
 using Backend.Models;
@@ -8,6 +9,7 @@ namespace Backend.Services;
 
 public class TokenService
 {
+    public const string TokenVersionClaim = "tokenVersion";
     private readonly IConfiguration _configuration;
 
     public TokenService(IConfiguration configuration)
@@ -35,7 +37,8 @@ public class TokenService
             new Claim(JwtRegisteredClaimNames.Email, account.Email),
             new Claim(ClaimTypes.NameIdentifier, account.Id.ToString()),
             new Claim(ClaimTypes.Role, account.Role.ToString()),
-            new Claim("passwordResetRequired", account.PasswordResetRequired ? "true" : "false")
+            new Claim("passwordResetRequired", account.PasswordResetRequired ? "true" : "false"),
+            new Claim(TokenVersionClaim, account.TokenVersion.ToString(CultureInfo.InvariantCulture), ClaimValueTypes.Integer64)
         };
 
         if (account.DealerId.HasValue)

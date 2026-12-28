@@ -1,0 +1,299 @@
+@inject ApiService Api
+
+@if (Role is not (AccountRole.Admin or AccountRole.Dealer))
+{
+    <div class="alert alert-danger">Not authorized.</div>
+}
+else
+{
+    var filtered = Filtered.ToList();
+    var pages = Math.Max(1, (filtered.Count + PageSize - 1) / PageSize);
+    var visiblePage = Math.Clamp(page, 1, pages);
+    <section class="card mb-4" aria-label="User management">
+        <div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+            <h4 class="h5 mb-0">User management</h4>
+            <span class="text-body-secondary small">@Accounts.Count users</span>
+        </div>
+        <div class="card-body">
+            @if (message is not null && Selected is null)
+            {
+                <div role="status" class="alert @(failed ? "alert-danger" : "alert-success")">@message</div>
+            }
+            <div class="row g-2 align-items-end mb-3">
+                <div class="col-md-6">
+                    <label class="form-label" for="user-search">Search users</label>
+                    <input id="user-search" class="form-control" placeholder="Name, email or organization" @bind="search" @bind:event="oninput" @bind:after="ResetPage" disabled="@Busy" />
+                </div>
+                <div class="col-md-3">
+                    <label class="form-label" for="user-role-filter">Role</label>
+                    <select id="user-role-filter" class="form-select" @bind="roleFilter" @bind:after="ResetPage" disabled="@Busy">
+                        <option value="">All roles</option>
+                        @foreach (var role in Enum.GetValues<AccountRole>().Where(r => Role == AccountRole.Admin || r != AccountRole.Admin)) { <option value="@role">@role</option> }
+                    </select>
+                </div>
+                <div class="col-md-3">
+                    <label class="form-label" for="user-status-filter">Status</label>
+                    <select id="user-status-filter" class="form-select" @bind="statusFilter" @bind:after="ResetPage" disabled="@Busy">
+                        <option value="">All statuses</option><option value="active">Active</option><option value="inactive">Inactive</option>
+                    </select>
+                </div>
+            </div>
+            @if (filtered.Count == 0)
+            {
+                <p class="text-body-secondary mb-0">No matching users.</p>
+            }
+            else
+            {
+                <div class="table-responsive">
+                    <table class="table table-hover align-middle mb-0">
+                        <thead><tr><th>Name / Email</th><th>Role</th><th>Organization</th><th>Status</th><th></th></tr></thead>
+                        <tbody>
+                            @foreach (var user in filtered.Skip((visiblePage - 1) * PageSize).Take(PageSize))
+                            {
+                                <tr @key="user.Id" class="@(user.Id == selectedId ? "table-active" : "")">
+                                    <td><div class="fw-semibold">@user.Name @if (user.Id == CurrentAccountId) { <span class="small text-body-secondary">(you)</span> }</div><div class="small text-body-secondary text-break">@user.Email</div></td>
+                                    <td>@user.Role</td>
+                                    <td>@AccountManagementUi.Organization(user, Dealers, Customers)</td>
+                                    <td>
+                                        <span class="badge @(user.IsActive ? "bg-success" : "bg-secondary")">@(user.IsActive ? "Active" : "Inactive")</span>
+                                        @if (user.PasswordResetRequired) { <div class="small text-body-secondary mt-1">Password change pending</div> }
+                                    </td>
+                                    <td class="text-end">
+                                        @if (CanManageUser(user))
+                                        { <button class="btn btn-outline-primary btn-sm" @onclick="() => SelectAsync(user.Id)" disabled="@Busy">Manage</button> }
+                                        else { <span class="small text-body-secondary">Read only</span> }
+                                    </td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+                @if (pages > 1)
+                {
+                    <div class="d-flex justify-content-between align-items-center mt-3">
+                        <span class="small text-body-secondary">@filtered.Count matching users · Page @visiblePage of @pages</span>
+                        <div class="btn-group btn-group-sm">
+                            <button class="btn btn-outline-secondary" disabled="@(Busy || visiblePage <= 1)" @onclick="() => page = visiblePage - 1">Previous</button>
+                            <button class="btn btn-outline-secondary" disabled="@(Busy || visiblePage >= pages)" @onclick="() => page = visiblePage + 1">Next</button>
+                        </div>
+                    </div>
+                }
+            }
+        </div>
+    </section>
+
+    @if (Selected is { } selected && CanManageUser(selected))
+    {
+        <section class="card mb-4" aria-label="Manage selected user">
+            <div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+                <div><h4 class="h5 mb-0">Manage @selected.Name</h4><span class="small text-body-secondary">@selected.Role · @AccountManagementUi.Organization(selected, Dealers, Customers)</span></div>
+                <button class="btn btn-outline-secondary btn-sm" @onclick="ClearSelection" disabled="@Busy">Close</button>
+            </div>
+            <div class="card-body">
+                @if (message is not null)
+                {
+                    <div role="status" class="alert @(failed ? "alert-danger" : "alert-success")">@message</div>
+                }
+                <fieldset disabled="@(Busy || confirmation is not null)">
+                    <div class="row g-3">
+                        <div class="col-lg-5">
+                            <h5 class="h6">Account details</h5>
+                            <label class="form-label" for="manage-user-name">Name</label>
+                            <input id="manage-user-name" class="form-control mb-2" maxlength="150" @bind="editName" @bind:event="oninput" />
+                            <label class="form-label" for="manage-user-email">Email</label>
+                            <input id="manage-user-email" class="form-control mb-2" type="email" maxlength="254" @bind="editEmail" @bind:event="oninput" />
+                            <p class="form-text">Saving changed details requires the user to sign in again.</p>
+                            <button class="btn btn-primary" @onclick="SaveIdentityAsync" disabled="@(!CanSaveIdentity)">Save changes</button>
+                        </div>
+                        <div class="col-lg-4">
+                            <h5 class="h6">Password reset</h5>
+                            <label class="form-label" for="manage-user-password">New temporary password</label>
+                            <input id="manage-user-password" class="form-control mb-2" type="password" autocomplete="new-password" maxlength="72" @bind="temporaryPassword" @bind:event="oninput" />
+                            <p class="form-text">The user must change it at next login. Existing sessions are revoked.</p>
+                            <button class="btn btn-outline-primary" @onclick="RequestPasswordReset" disabled="@(!AccountManagementUi.ValidPassword(temporaryPassword))">Reset password</button>
+                        </div>
+                        <div class="col-lg-3">
+                            <h5 class="h6">Account status</h5>
+                            @if (selected.IsActive)
+                            {
+                                <p class="text-success fw-semibold">Active</p>
+                                @if (AccountManagementUi.CanDeactivate(selected) && selected.Id != CurrentAccountId)
+                                { <button class="btn btn-outline-danger" @onclick="RequestDeactivation">Deactivate account</button> }
+                                else { <p class="small text-body-secondary">This account cannot be deactivated here.</p> }
+                            }
+                            else
+                            {
+                                <p class="text-body-secondary fw-semibold">Inactive</p>
+                                <button class="btn btn-outline-success" @onclick="RequestActivation">Reactivate account</button>
+                            }
+                            <p class="form-text mt-2">Changing status preserves units and measurements.</p>
+                        </div>
+                    </div>
+                </fieldset>
+                @if (confirmation is not null)
+                {
+                    <div class="alert alert-warning mt-3 mb-0" role="alert">
+                        <div class="fw-semibold mb-2">@ConfirmationText(selected)</div>
+                        <div class="d-flex gap-2"><button class="btn @(confirmation == "deactivate" ? "btn-danger" : "btn-primary")" disabled="@Busy" @onclick="ConfirmAsync">Confirm</button><button class="btn btn-outline-secondary" disabled="@Busy" @onclick="CancelConfirmation">Cancel</button></div>
+                    </div>
+                }
+                <hr />
+                <h5 class="h6">Assigned units</h5>
+                @if (unitsLoading) { <p>Loading assigned units...</p> }
+                else if (unitsError is not null) { <p class="text-danger">@unitsError</p> }
+                else if (assignedUnits.Count == 0) { <p class="text-body-secondary mb-0">No assigned units.</p> }
+                else
+                {
+                    <div class="table-responsive">
+                        <table class="table table-sm align-middle mb-0">
+                            <thead><tr><th>Unit</th><th>Ownership</th><th>Customer</th><th>Salesperson</th></tr></thead>
+                            <tbody>
+                                @foreach (var unit in assignedUnits)
+                                {
+                                    <tr @key="unit.Id"><td><a href="@($"/unit/{unit.Id}")">@OwnershipUi.UnitLabel(unit)</a></td><td>@OwnershipUi.OwnershipLabel(unit.OwnershipStatus)</td><td>@(unit.CustomerName ?? "—")</td><td>@(unit.SalespersonName ?? "—")</td></tr>
+                                }
+                            </tbody>
+                        </table>
+                    </div>
+                }
+            </div>
+        </section>
+    }
+}
+
+@code {
+    [Parameter, EditorRequired] public AccountRole Role { get; set; }
+    [Parameter, EditorRequired] public IReadOnlyList<AccountDto> Accounts { get; set; } = [];
+    [Parameter] public IReadOnlyList<DealerDto> Dealers { get; set; } = [];
+    [Parameter] public IReadOnlyList<CustomerDto> Customers { get; set; } = [];
+    [Parameter] public Guid? CurrentAccountId { get; set; }
+    [Parameter] public Guid? InitialAccountId { get; set; }
+    [Parameter] public bool ExternalBusy { get; set; }
+    [Parameter] public EventCallback<bool> BusyChanged { get; set; }
+    [Parameter] public EventCallback ReloadRequested { get; set; }
+    [Parameter] public EventCallback SessionExpired { get; set; }
+
+    private const int PageSize = 10;
+    private int page = 1, previewRevision;
+    private bool saving, failed, unitsLoading, initialized;
+    private bool Busy => saving || unitsLoading || ExternalBusy;
+    private Guid? selectedId;
+    private IReadOnlyList<AccountDto>? previousAccounts;
+    private string search = "", roleFilter = "", statusFilter = "", editName = "", editEmail = "", temporaryPassword = "";
+    private string? message, unitsError, confirmation;
+    private List<UnitDto> assignedUnits = [];
+    private bool AsDealer => Role == AccountRole.Dealer;
+    private bool CanManageUser(AccountDto account) => AccountManagementUi.CanManage(account) &&
+        (Role == AccountRole.Admin || (AsDealer && account.Role is AccountRole.Salesperson or AccountRole.Customer));
+    private AccountDto? Selected => Accounts.FirstOrDefault(a => a.Id == selectedId);
+    private IEnumerable<AccountDto> Filtered => AccountManagementUi.Filter(Accounts, search, roleFilter, statusFilter, Dealers, Customers);
+    private bool CanSaveIdentity => Selected is { } a && AccountManagementUi.ValidIdentity(editName, editEmail) &&
+        (editName.Trim() != a.Name || !string.Equals(editEmail.Trim().ToLowerInvariant(), a.Email, StringComparison.Ordinal));
+
+    protected override async Task OnParametersSetAsync()
+    {
+        if (Role is not (AccountRole.Admin or AccountRole.Dealer)) { ClearSelection(); return; }
+        if (!initialized) { initialized = true; selectedId = InitialAccountId; }
+        if (ReferenceEquals(previousAccounts, Accounts)) return;
+        previousAccounts = Accounts;
+        if (Selected is not { } account || !CanManageUser(account)) { ClearSelection(); return; }
+        ResetEditor(account);
+        await LoadUnitsAsync(account.Id);
+    }
+
+    private void ResetPage() => page = 1;
+
+    private async Task SelectAsync(Guid id)
+    {
+        if (Busy || Accounts.FirstOrDefault(a => a.Id == id) is not { } account || !CanManageUser(account)) return;
+        selectedId = id; message = null;
+        ResetEditor(account);
+        await LoadUnitsAsync(id);
+    }
+
+    private void ResetEditor(AccountDto account)
+    {
+        editName = account.Name; editEmail = account.Email; temporaryPassword = ""; confirmation = null;
+    }
+
+    private void ClearSelection()
+    {
+        previewRevision++; selectedId = null; assignedUnits = []; unitsLoading = false; unitsError = null;
+        editName = editEmail = temporaryPassword = ""; confirmation = null;
+    }
+
+    private async Task LoadUnitsAsync(Guid id)
+    {
+        var revision = ++previewRevision;
+        unitsLoading = true; assignedUnits = []; unitsError = null;
+        try
+        {
+            var result = await Api.GetManagedAccountUnitsAsync(id, AsDealer);
+            if (revision == previewRevision && selectedId == id) assignedUnits = result;
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Unauthorized && SessionExpired.HasDelegate)
+        { if (revision == previewRevision) { ClearSelection(); await SessionExpired.InvokeAsync(); } }
+        catch (Exception ex) { if (revision == previewRevision) unitsError = OwnershipUi.ErrorMessage(ex); }
+        finally { if (revision == previewRevision) unitsLoading = false; }
+    }
+
+    private string ConfirmationText(AccountDto selected) => confirmation switch
+    {
+        "password" => $"Reset the password for {selected.Name}? Existing sessions will lose access.",
+        "deactivate" => $"Deactivate {selected.Name}? Login will be blocked, but assigned units and measurements are preserved.",
+        _ => $"Reactivate {selected.Name}? A new login is required."
+    };
+
+    private void CancelConfirmation() { if (confirmation == "password") temporaryPassword = ""; confirmation = null; }
+    private void RequestPasswordReset() => confirmation = "password";
+    private void RequestDeactivation() => confirmation = "deactivate";
+    private void RequestActivation() => confirmation = "activate";
+
+    private Task SaveIdentityAsync() => Busy || Selected is not { } a || !CanManageUser(a) || !CanSaveIdentity
+        ? Task.CompletedTask : MutateAsync(a, () => Api.UpdateAccountAsync(a.Id, new() { Name = editName.Trim(), Email = editEmail.Trim(), ExpectedVersion = a.Version }, AsDealer), "Account details saved.", true);
+
+    private Task ConfirmAsync()
+    {
+        if (Busy || Selected is not { } a || !CanManageUser(a)) return Task.CompletedTask;
+        var action = confirmation; confirmation = null;
+        if (action == "password" && AccountManagementUi.ValidPassword(temporaryPassword))
+        {
+            var password = temporaryPassword; temporaryPassword = "";
+            return MutateAsync(a, () => Api.ResetAccountPasswordAsync(a.Id, new() { TempPassword = password, ExpectedVersion = a.Version }, AsDealer), "Temporary password set.", true);
+        }
+        if (action == "deactivate" && AccountManagementUi.CanDeactivate(a) && a.Id != CurrentAccountId)
+            return MutateAsync(a, () => Api.SetAccountStatusAsync(a.Id, new() { IsActive = false, ExpectedVersion = a.Version }, AsDealer), "Account deactivated.");
+        if (action == "activate" && !a.IsActive)
+            return MutateAsync(a, () => Api.SetAccountStatusAsync(a.Id, new() { IsActive = true, ExpectedVersion = a.Version }, AsDealer), "Account reactivated.");
+        return Task.CompletedTask;
+    }
+
+    private async Task MutateAsync(AccountDto target, Func<Task> operation, string success, bool revokesOwnSession = false)
+    {
+        if (Busy) return;
+        saving = true; message = null;
+        var committed = false;
+        try
+        {
+            await BusyChanged.InvokeAsync(true);
+            await operation();
+            committed = true;
+            if (revokesOwnSession && target.Id == CurrentAccountId) { ClearSelection(); await SessionExpired.InvokeAsync(); return; }
+            failed = false; message = success;
+            await ReloadRequested.InvokeAsync();
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Unauthorized)
+        { ClearSelection(); await SessionExpired.InvokeAsync(); }
+        catch (Exception ex)
+        {
+            if (committed) { ClearSelection(); failed = true; message = "Change saved, but the account list could not be refreshed. Refresh the page before making further changes."; return; }
+            failed = true; message = OwnershipUi.ErrorMessage(ex);
+            if (ex is HttpRequestException http && http.StatusCode is System.Net.HttpStatusCode.Conflict or System.Net.HttpStatusCode.NotFound)
+            {
+                try { await ReloadRequested.InvokeAsync(); }
+                catch { ClearSelection(); message = "Unable to refresh accounts. Refresh the page before retrying."; }
+            }
+        }
+        finally { saving = false; temporaryPassword = ""; await BusyChanged.InvokeAsync(false); }
+    }
+}

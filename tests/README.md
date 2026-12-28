@@ -52,11 +52,11 @@ Never deploy this Compose file or broker configuration.
 |---|---|
 | Parser | Legacy/new MQTT JSON validation, device identification, optional fields |
 | Telemetry | Measurement/state mapping, stale reports, configuration retention |
-| Frontend | Blazor component HTML rendering, telemetry and dashboard ownership display, dealer/salesperson management states, role-specific HTTP methods/payloads, login routing, admin target filtering |
+| Frontend | Blazor component HTML rendering, telemetry and dashboard ownership display, dealer/salesperson management states, role-specific HTTP methods/payloads, login routing, admin target filtering, account management list/editor, lifecycle DTOs and versioned API payloads |
 | Database | Migration from the pre-telemetry schema, actual PostgreSQL JSONB and ingestion, deletion |
-| Ownership | Migration of legacy dealer/customer links, unresolved ownership, salesperson relation and non-destructive account removal |
-| Api | Real HTTP endpoints with synthetic test authentication; four-role access, cross-dealer isolation, stale claims, safe assignments and inventory returns, salesperson creation, concurrent email checks, responsibility changes, frontend DTO compatibility, scoped ownership display and legacy/conflicting links |
-| EndToEnd | Real Mosquitto, MQTT ingestion, PostgreSQL, JWT login, salesperson password change and assignment/revocation, ownership display, HTTP and scoped SignalR notifications |
+| Ownership | Migration of legacy dealer/customer links, unresolved ownership, salesperson relation, non-destructive account removal, account lifecycle defaults, deactivation data preservation, token-version claim and concurrency |
+| Api | Real HTTP endpoints with synthetic test authentication; four-role access, cross-dealer isolation, stale claims, safe assignments and inventory returns, salesperson creation, concurrent email checks, responsibility changes, account management validation and versioning, reciprocal admin deactivation, frontend DTO compatibility, scoped ownership display and legacy/conflicting links |
+| EndToEnd | Real Mosquitto, MQTT ingestion, PostgreSQL, JWT login, password change and temporary-password restrictions for all roles, account deactivation/reactivation, stale token rejection, ownership assignment/revocation, HTTP and version-scoped SignalR notifications |
 
 The final browser interaction is a separate manual acceptance test. These
 checks do not prove the entire system is production-ready.

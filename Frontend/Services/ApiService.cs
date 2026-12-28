@@ -183,6 +183,30 @@ public class ApiService
             ?? new List<UnitDto>();
     }
 
+    private string ManagedAccountUrl(Guid accountId, bool asDealer) =>
+        BackendBase + $"api/{(asDealer ? "dealer" : "admin")}/accounts/{accountId}";
+
+    public async Task<List<UnitDto>> GetManagedAccountUnitsAsync(Guid accountId, bool asDealer = false) =>
+        await _httpClient.GetFromJsonAsync<List<UnitDto>>(ManagedAccountUrl(accountId, asDealer) + "/assigned-units") ?? [];
+
+    public async Task UpdateAccountAsync(Guid accountId, UpdateAccountDto dto, bool asDealer = false)
+    {
+        using var response = await _httpClient.PutAsJsonAsync(ManagedAccountUrl(accountId, asDealer), dto);
+        response.EnsureSuccessStatusCode();
+    }
+
+    public async Task SetAccountStatusAsync(Guid accountId, SetAccountStatusDto dto, bool asDealer = false)
+    {
+        using var response = await _httpClient.PutAsJsonAsync(ManagedAccountUrl(accountId, asDealer) + "/status", dto);
+        response.EnsureSuccessStatusCode();
+    }
+
+    public async Task ResetAccountPasswordAsync(Guid accountId, ResetAccountPasswordDto dto, bool asDealer = false)
+    {
+        using var response = await _httpClient.PutAsJsonAsync(ManagedAccountUrl(accountId, asDealer) + "/password-reset", dto);
+        response.EnsureSuccessStatusCode();
+    }
+
     public async Task RemoveUnitFromAccountAsync(Guid accountId, Guid unitId)
     {
         var response = await _httpClient.DeleteAsync(

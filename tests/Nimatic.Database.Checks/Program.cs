@@ -110,7 +110,7 @@ await using (var db=new AppDbContext(options))
     Check("New hardware automatically registered to test admin",unit.AccountId==adminId);
     Check("Initial measurement and state created",await db.Measurements.CountAsync(x=>x.UnitId==newId)==1 && await db.UnitDeviceStates.CountAsync(x=>x.UnitId==newId)==1);
     // Test existing history deletion endpoint directly through an authenticated admin context.
-    var controller=new UnitsController(db){ControllerContext=new ControllerContext{HttpContext=new DefaultHttpContext{User=new ClaimsPrincipal(new ClaimsIdentity(new[]{new Claim(ClaimTypes.NameIdentifier,adminId.ToString()),new Claim(ClaimTypes.Role,"Admin")},"IntegrationTest"))}}};
+    var controller=new UnitsController(db){ControllerContext=new ControllerContext{HttpContext=new DefaultHttpContext{User=new ClaimsPrincipal(new ClaimsIdentity(new[]{new Claim(ClaimTypes.NameIdentifier,adminId.ToString()),new Claim(ClaimTypes.Role,"Admin"),new Claim(TokenService.TokenVersionClaim,"1")},"IntegrationTest"))}}};
     Check("History delete returns success",await controller.DeleteMeasurements(oldId) is OkObjectResult);
 }
 await using (var db=new AppDbContext(options))

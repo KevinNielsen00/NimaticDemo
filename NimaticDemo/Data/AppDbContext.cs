@@ -27,6 +27,18 @@ public class AppDbContext : DbContext
             .HasConversion<string>();
 
         modelBuilder.Entity<Account>()
+            .Property(a => a.IsActive)
+            .HasDefaultValue(true);
+
+        modelBuilder.Entity<Account>()
+            .Property(a => a.TokenVersion)
+            .HasDefaultValue(1L)
+            .IsConcurrencyToken();
+
+        modelBuilder.Entity<Account>().ToTable(t =>
+            t.HasCheckConstraint("CK_Accounts_TokenVersion_Positive", "\"TokenVersion\" > 0"));
+
+        modelBuilder.Entity<Account>()
             .HasOne(a => a.Dealer)
             .WithMany(d => d.Accounts)
             .HasForeignKey(a => a.DealerId)
